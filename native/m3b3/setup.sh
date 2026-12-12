@@ -131,6 +131,7 @@ if [ "$G6_FSR3" = 1 ]; then
   cp "$M3/fsr3_spv.h" /tmp/fsr3_spv.h
 fi
 cp "$M3/menu.inc" /tmp/menu.inc           # the in-game menu (included by the inline loop)
+cp "$M3/fm_native.inc" /tmp/fm_native.inc # the MVFG-owned GTA6-FM settings page
 cp "$M3/menu_draw.h" /tmp/menu_draw.h     # its look + compositing (no console code; menu_preview.py runs it on a PC)
 cp "$M3/menu_font.h" /tmp/menu_font.h     # its text (gen_menu_font.py from DejaVu Sans)
 # mvfg_spv.h must be compiled from the mvfg.comp in the tree (2b0249f changed the shader without regenerating it, so
