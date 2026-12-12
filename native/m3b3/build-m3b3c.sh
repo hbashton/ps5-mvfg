@@ -41,8 +41,8 @@ cp "${LOSSLESS_DLL:-$HERE/../../Lossless.dll}" "$HERE/lossless.bin"  # your copy
 # the payload's name: m3b3c.elf, or m3b3c-120.elf for the 40->120 build (G6_MULTIGEN=1); OUT= overrides
 if [ "${G6_MULTIGEN:-0}" = 1 ]; then OUT=${OUT:-m3b3c-120.elf}; else OUT=${OUT:-m3b3c.elf}; fi
 rm -f "$HERE/$OUT"
-"$SDK/bin/prospero-clang" -Wall -Wextra -Werror -O2 -I"$HERE" -I"$M2" -I"$M2R" -o "$HERE/$OUT" "$HERE/m3b3c.c" "$HERE/vk_blob.o" "$HERE/lossless_blob.o" \
-  2>&1 | grep -v 'no version information' || true
+"$SDK/bin/prospero-clang" -Wall -Wextra -Werror -O2 -I"$HERE" -I"$M2" -I"$M2R" -o "$HERE/$OUT" \
+  "$HERE/m3b3c.c" "$HERE/vk_blob.o" "$HERE/lossless_blob.o"
 test -s "$HERE/$OUT" || { echo "BUILD FAILED: m3b3c"; exit 1; }
 ls -la "$HERE/$OUT"
 sha256sum "$HERE/$OUT"
