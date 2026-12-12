@@ -40,6 +40,7 @@
 #define MB_CROSS 0x4000u
 #define MB_TOUCHPAD 0x100000u
 #define MENU_COMBO (MB_L1 | MB_R1 | MB_TOUCHPAD)
+#define FM_MENU_COMBO (MB_R1 | MB_DOWN)
 #define MENU_FRAME_BYTES (3840ull * 2176ull * 4ull) /* the layout menu_draw.h places its region in */
 
 static volatile int g_ival[IT_COUNT] = {}; /* every row's value (menu_draw.h IT_*) */
@@ -84,6 +85,8 @@ static void mpad_unlock(void)
 {
     __atomic_store_n(&g_mpad_lock, 0, __ATOMIC_RELEASE);
 }
+
+#include "fm_native.inc"
 
 static bool flag_on(const char *name)
 {
@@ -1183,8 +1186,20 @@ static void menu_input(uint32_t b, uint64_t now)
         g_mpad_hold = false;
         return;
     }
+    /* R1 + Down opens MVFG's native GTA6-FM controls only after ABI v2 has
+     * answered. The original L1 + R1 + touchpad frame-generation menu stays
+     * independent. */
+    /* The second button completes the chord; requiring both new edges in one
+     * sample misses the normal case where R1 is held before Down is pressed. */
+    if ((b & FM_MENU_COMBO) == FM_MENU_COMBO && (pressed & FM_MENU_COMBO) &&
+        (!g_menu_open || g_menu_page == MD_PAGE_FM))
+    {
+        fm_native_toggle();
+        g_mpad_hold = true;
+        return;
+    }
     /* the shortcut: the press that completes L1 + R1 + touchpad toggles the menu */
-    if ((b & MENU_COMBO) == MENU_COMBO && (pressed & MENU_COMBO))
+    if (g_menu_page != MD_PAGE_FM && (b & MENU_COMBO) == MENU_COMBO && (pressed & MENU_COMBO))
     {
         g_menu_open = !g_menu_open;
         if (g_menu_open)
@@ -1196,7 +1211,7 @@ static void menu_input(uint32_t b, uint64_t now)
         g_mpad_hold = true;
         return;
     }
-    if (g_mpad_hold && !(recent & MENU_COMBO))
+    if (g_mpad_hold && !(recent & (MENU_COMBO | FM_MENU_COMBO)))
         g_mpad_hold = false;
     if (!g_menu_open || g_mpad_hold)
         return;
@@ -1210,6 +1225,11 @@ static void menu_input(uint32_t b, uint64_t now)
             nav |= b & (MB_UP | MB_DOWN);
             g_mpad_repeat_t = now + NS_TO_TSC(70000000ull);
         }
+    }
+    if (g_menu_page == MD_PAGE_FM)
+    {
+        fm_native_input(pressed, nav);
+        return;
     }
     const int page = g_menu_page >= 0 && g_menu_page < MD_PAGES ? g_menu_page : 0;
     int count = 0;
@@ -1642,6 +1662,7 @@ static void *menu_thread(void *arg)
     uint64_t s_drawn_t = 0;
     for (;;)
     {
+        fm_native_poll();
         /* the status banner: what to say now */
         {
             static int said_on = 0, ul_was = 0;
@@ -1891,6 +1912,7 @@ static void menu_install(void)
     }
 #endif
     menu_read_switches();
+    fm_native_init();
     g_menu_facts_hdr = menu_hdr_now(), g_menu_facts_120 = menu_screen_120();
     /* a new install (2026-12-03): the payload found no settings on this console and asks for the AUTO preset - what
      * this menu recommends for this console and screen (a Pro on a 120 Hz screen: 40 -> 120) - once

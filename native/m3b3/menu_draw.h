@@ -163,7 +163,8 @@ static const char *const MD_UPS_STUCK_HELP =
     "OFF at the next launch: the render could not go back\nwhile the game runs. Restart the game to apply.";
 static const char *const MD_RENDER_OFF_HELP =
     "Upscaler OFF: the game renders as it launched. Pick\nGAME TAA above to change the render resolution.";
-#define MD_PAGES 5     /* 0 main, 1 tuning, 2 game patches, 3 your XML patches, 4 upscaling */
+#define MD_PAGE_FM 5
+#define MD_PAGES 6     /* 0 main, 1 tuning, 2 game patches, 3 XML patches, 4 upscaling, 5 GTA6-FM */
 #define MD_MAX_ITEMS 8 /* rows on a page, at most */
 #define MD_MAX_VALS 16
 struct md_item
@@ -175,6 +176,10 @@ struct md_item
     bool info = false;             /* an action row that only tells something: no chevron */
     bool greyed = false;           /* shown, not changeable now (help says why) */
 };
+/* Filled from the versioned GTA6-FM bridge by the menu worker. The pad hook
+ * reads only the selected row and emits a bounded command. */
+static md_item g_md_fm_rows[MD_MAX_ITEMS];
+static volatile int g_md_fm_count = 0;
 static const char *const MD_GEN_NAMES[3] = {"MOTION", "LSFG", "FSR3"};
 static const md_item MD_IT[IT_COUNT] = {
     {"★", "Preset", 0, {}, ""}, /* values and help from md_state: the built-in presets and the players' own */
@@ -416,6 +421,11 @@ struct md_view
 };
 static inline const md_item *md_page_items(int page, int *count)
 {
+    if (page == MD_PAGE_FM)
+    {
+        *count = g_md_fm_count;
+        return g_md_fm_rows;
+    }
     if (page == 3)
     {
         *count = g_md_xcount;
@@ -754,9 +764,11 @@ static void md_render(uint16_t *cv, const md_view &v)
 
     /* header: title, subtitle, sparkle */
     const float L = MD_L;
-    md_text(cv, MF_TITLE, L, MD_INSET + 34, "FRAME GEN", MD_WHITE, 3.f, MD_TITLE_GRAD);
+    md_text(cv, MF_TITLE, L, MD_INSET + 34, v.page == MD_PAGE_FM ? "FM RADIO" : "FRAME GEN", MD_WHITE, 3.f,
+            MD_TITLE_GRAD);
     md_text(cv, MF_SUB, L + 2, MD_INSET + 136,
-            v.page == 4   ? "UPSCALING"
+            v.page == MD_PAGE_FM ? "GTA6-FM"
+            : v.page == 4   ? "UPSCALING"
             : v.page == 3 ? "YOUR XML PATCHES"
             : v.page == 2 ? "GAME PATCHES"
             : v.page == 1 ? "TUNING"
@@ -867,7 +879,7 @@ static void md_render(uint16_t *cv, const md_view &v)
     md_text(cv, MF_FOOT, L, yf, "MENU BY", FOOT, 4.f);
     md_image(cv, g_mf_xlogo, (int)(xl + 0.5f), (int)yf + 3, md_rgb{200, 206, 225}, 1.f);
     md_text(cv, MF_FOOT, xl + MF_XLOGO_BOX + 14, yf, "@SWORD_PDF", md_rgb{190, 196, 220}, 3.f);
-    const char *hint = v.page ? "○  BACK" : "○  CLOSE";
+    const char *hint = (v.page && v.page != MD_PAGE_FM) ? "○  BACK" : "○  CLOSE";
     const float hw_ = md_text_w(MF_FOOT, hint, 2.f) + 36.f;
     md_capsule(cv, MD_W - L - hw_ / 2.f + 6.f, yf + 14.f, hw_ / 2.f, 22.f, 22.f, FOOT, 0.f, 1.f, 0.f, 0.8f, 0.8f);
     md_text(cv, MF_FOOT, MD_W - L - hw_ + 24.f, yf, hint, md_rgb{160, 168, 196}, 2.f);

@@ -1,0 +1,59 @@
+name: Build integrated MVFG and GTA6-FM
+
+on:
+  push:
+    branches:
+      - codex/gta6fm-mvfg-v09-integration
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      PS5SX2: ${{ github.workspace }}/toolchain/PS5SX2
+    steps:
+      - name: Check out MVFG integration source
+        uses: actions/checkout@v4
+
+      - name: Check out PS5SX2 build inputs
+        uses: actions/checkout@v4
+        with:
+          repository: Swordpdf/PS5SX2
+          ref: 6ca7271e90ae0b7907d602fdd2543ba1796edfb6
+          path: toolchain/PS5SX2
+          sparse-checkout: |
+            /ps5/proto/native/tooling/
+            /ps5/coreorbis/orbis-shims/ehframe.ld
+            /3rdparty/vulkan/include/
+          sparse-checkout-cone-mode: false
+
+      - name: Install host compiler and shader tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y \
+            clang-18 lld-18 llvm-18 glslang-tools spirv-tools zlib1g-dev
+          echo "/usr/lib/llvm-18/bin" >> "$GITHUB_PATH"
+
+      - name: Prepare PS5 SDKs and native link tool
+        run: |
+          PS5_CLANG=/usr/lib/llvm-18/bin/clang \
+          CXX=/usr/lib/llvm-18/bin/clang++ \
+          LLD=/usr/lib/llvm-18/bin/ld.lld \
+            bash toolchain/setup.sh
+
+      - name: Build FM companion, one-shot payload, and auto-launcher
+        run: bash toolchain/build-all.sh
+
+      - name: Upload built payloads
+        uses: actions/upload-artifact@v4
+        with:
+          name: mvfg-v09-gta6-fm-${{ github.sha }}
+          if-no-files-found: error
+          path: |
+            native/gta6-fm/gta6fm.elf
+            native/one/ps5-fg-tester.elf
+            native/auto/ps5-fg-auto-tester.elf

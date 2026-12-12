@@ -21,6 +21,7 @@ per-file `Copyright` / `SPDX-License-Identifier` headers intact in anything you 
 | FSR 3.1 shaders | `native/m3b3/fsr3/` | MIT, adapted from AMD `FidelityFX-SDK` (`native/m3b3/fsr3/README.md`) |
 | VKLoader + VMA | `native/m3b3/vkloader/` | the Vulkan loader shim and AMD VMA (MIT) |
 | ps5-native-tool source | `native/tool/` | the module's SCE link step |
+| GTA6-FM companion | `native/gta6-fm/` | radio backend vendored from the recorded upstream commit; built as a separate `gta6fm.elf` |
 
 The `mesa-util` objects (`u_thread.o`, `anon_file.o`, `os_file.o`) are compiled from **Mesa** (MIT); the driver is
 derived from Mesa.
@@ -66,7 +67,7 @@ has the same layout and import tables as the one built with LLVM 18, and runs on
 
 ```bash
 bash toolchain/setup.sh                      # downloads the two payload SDKs, makes the AGC link stubs, builds ps5-native-tool
-PS5SX2=/path/to/PS5SX2 bash toolchain/build-all.sh   # module + native/one/ps5-fg-tester.elf
+PS5SX2=/path/to/PS5SX2 bash toolchain/build-all.sh   # module + GTA6-FM + one-shot + native/auto/ps5-fg-auto-tester.elf
 ```
 
 `PS5SX2` is a checkout of the PS5SX2 repository (its `ps5/proto/native/tooling`, `ehframe.ld` and Vulkan headers are
@@ -82,6 +83,31 @@ MODULE_FROM=/path/to/ps5-fg-tester.elf VARIANT=120 TESTER=1 bash native/one/buil
 The module build (`build-m3b3c.sh` → `setup.sh` → `build-lsfg.sh`) links the driver from `$VK`. By default `$VK` is
 the owner's local `~/drv-203/ps5vk-133r57b-dbg` if present, otherwise this repo's `driver/prebuilt`. Set `VK` to
 point at a driver you built yourself.
+
+## GTA6-FM integration
+
+This checkout starts from stock MVFG v0.9 and includes the GTA6-FM source in `native/gta6-fm/`. MVFG owns the FM
+settings screen and draws it through its existing menu compositor. The GTA6-FM companion remains a separate payload:
+it injects the game's Custom radio station, streams audio, detects the active game radio state, and accepts bounded
+commands through the versioned bridge in `native/fm_bridge.h`.
+
+`toolchain/build-all.sh` builds `native/gta6-fm/gta6fm.elf`, the one-shot tester, and
+`native/auto/ps5-fg-auto-tester.elf` (an auto-launcher embedding that exact MVFG build). To build just the FM
+companion, use `make -C native/gta6-fm SDK="$(pwd)/toolchain/ps5-payload-sdk"` after `toolchain/setup.sh`. The
+auto-launcher loads MVFG on game launches; load the GTA6-FM companion separately. The native FM screen becomes
+available after both sides complete the v2 capability/heartbeat
+handshake. Load MVFG before the companion; if the handshake is late, the FM backend retries while keeping its legacy
+overlay disabled. **R1 + Down** opens or closes the native screen; use Up/Down to select, Left/Right to change playlist or volume, Cross to
+pause or activate the selected row, and Circle to close.
+
+Automatic pause follows the game state: playback is allowed only while the player is in a vehicle, the game radio is
+on, and GTA6-FM's Custom station is selected. Turning the game radio off, choosing another station, leaving the
+vehicle, suspending GTA VI on the PS5 home screen, or losing a valid game-state read pauses the stream. The user pause
+control remains independent.
+
+In MVFG coexistence mode, GTA6-FM's legacy menu and widget drawing are disabled so they cannot enter the old overlay
+path. The native MVFG menu currently exposes playback, playlist, volume, shuffle, and library refresh controls; the
+FM widget is not rendered by this integration.
 
 ## Rebuilding the driver
 
