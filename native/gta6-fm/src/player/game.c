@@ -374,6 +374,27 @@ int game_add_custom(void) {
         }
     }
 
+    /* The MVFG path reuses a station object instead of allocating our clone.
+     * If GTA6-FM is reloaded while that station is still in the wheel, attach
+     * to it by its asset hash instead of hijacking a second station (or using
+     * PAGE_RVA, which MVFG reserves for reg_shared). */
+    if (in_list < 0 && g_mvfg_detected) {
+        const uint32_t custom_hash = joaat("VIP_RADIO_CUSTOM");
+        for (uint32_t i = 0; i < wheel; i++) {
+            if (!list[i]) continue;
+            uint64_t as = 0;
+            uint32_t h = 0;
+            if (!rd(list[i] + ST_ASSET, &as, 8) && as && !rd(as + 8, &h, 4) && h == custom_hash) {
+                g_clone = list[i];
+                g_ext_custom = 1;
+                L("game_add: existing GTA6-FM Custom station found at index %u (%llx), attaching",
+                  i, (unsigned long long)g_clone);
+                game_ui_entry();
+                return 0;
+            }
+        }
+    }
+
     if (in_list >= 0)
         L("game_add: Custom already in list (index %d), refreshing", in_list);
 

@@ -1182,7 +1182,12 @@ static void menu_input(uint32_t b, uint64_t now)
     if (!live && !menu_gap_kept(last, now)) /* our loop is not on screen (stopped, or not a layout the menu fits) */
     {
         if (g_menu_open)
-            g_menu_open = false, g_menu_change++;
+        {
+            if (g_menu_page == MD_PAGE_FM)
+                fm_native_close();
+            else
+                g_menu_open = false, g_menu_change++;
+        }
         g_mpad_hold = false;
         return;
     }

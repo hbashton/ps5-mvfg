@@ -9,7 +9,7 @@
 #define FM_BRIDGE_ADDR (GAME_BASE + (uint64_t)FM_BRIDGE_OFF)
 
 static volatile fm_bridge *g_fm_bridge = nullptr;
-static volatile bool g_fm_ready = false;
+static bool g_fm_ready = false;
 static volatile uint32_t g_fm_state_seen = 0;
 static uint64_t g_fm_last_heartbeat = 0;
 static uint32_t g_fm_last_ack = 0;
@@ -144,9 +144,10 @@ static void fm_native_poll(void)
                        (mvfg_caps & FM_CAP_REQUIRED) == FM_CAP_REQUIRED &&
                        (fm_caps & FM_CAP_REQUIRED) == FM_CAP_REQUIRED && fm_heartbeat && now >= fm_heartbeat &&
                        now - fm_heartbeat <= 1500u;
-    if (ready != g_fm_ready)
+    const bool was_ready = __atomic_load_n(&g_fm_ready, __ATOMIC_ACQUIRE);
+    if (ready != was_ready)
     {
-        g_fm_ready = ready;
+        __atomic_store_n(&g_fm_ready, ready, __ATOMIC_RELEASE);
         g_menu_change++;
         flog("/data/ps5-framegen-logs/ps5-worker.txt", "fm: v2 backend %s\n", ready ? "ready" : "lost");
     }
@@ -163,6 +164,11 @@ static void fm_native_poll(void)
         const uint32_t after = __atomic_load_n(&b->state_seq, __ATOMIC_ACQUIRE);
         if (before == after && !(after & 1u))
         {
+            /* Bound strings from a peer even if it crashes mid-write or an
+             * incompatible payload advertises the same ABI by mistake. */
+            snapshot.title[sizeof(snapshot.title) - 1] = 0;
+            snapshot.category[sizeof(snapshot.category) - 1] = 0;
+            snapshot.detail[sizeof(snapshot.detail) - 1] = 0;
             if (after != g_fm_state_seen)
             {
                 g_fm_state = snapshot;
@@ -202,7 +208,7 @@ static void fm_native_poll(void)
 static bool fm_native_send(uint32_t type, int32_t arg)
 {
     volatile fm_bridge *b = g_fm_bridge;
-    if (!b || !g_fm_ready)
+    if (!b || !__atomic_load_n(&g_fm_ready, __ATOMIC_ACQUIRE))
         return false;
     const uint32_t write_seq = __atomic_load_n(&b->command_write, __ATOMIC_RELAXED);
     const uint32_t read_seq = __atomic_load_n(&b->command_read, __ATOMIC_ACQUIRE);

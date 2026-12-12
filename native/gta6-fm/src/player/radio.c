@@ -1688,8 +1688,10 @@ static int fm_bridge_pump(void) {
             result = FM_ACK_REJECTED;
             break;
         }
-        game_bridge_write((uint32_t)offsetof(struct fm_bridge, command_ack_seq), &cmd.seq, sizeof cmd.seq);
         game_bridge_write((uint32_t)offsetof(struct fm_bridge, command_ack_result), &result, sizeof result);
+        /* Publish the sequence last so MVFG cannot observe a new ack with the
+         * previous command's result. */
+        game_bridge_write((uint32_t)offsetof(struct fm_bridge, command_ack_seq), &cmd.seq, sizeof cmd.seq);
         read_seq++;
         game_bridge_write((uint32_t)offsetof(struct fm_bridge, command_read), &read_seq, sizeof read_seq);
         if (playback_cmd != C_NONE)
