@@ -2,10 +2,8 @@
  * model and appends commands to the bounded bridge ring. The menu worker reads
  * the FM snapshot and the existing present path draws the screen. */
 #include "fm_bridge.h"
-#include <sys/stat.h>
 #include <time.h>
 
-#define FM_DATA_DIR "/data/gta6-fm"
 #define FM_BRIDGE_ADDR (GAME_BASE + (uint64_t)FM_BRIDGE_OFF)
 
 static volatile fm_bridge *g_fm_bridge = nullptr;
@@ -27,10 +25,8 @@ static uint64_t fm_monotonic_ms(void)
 
 static void fm_native_init(void)
 {
-    struct stat st = {};
-    if (stat(FM_DATA_DIR, &st) != 0 || !S_ISDIR(st.st_mode))
-        return; /* no GTA6-FM configuration: leave the reserved BSS alone */
-
+    /* This BSS slot is reserved by the integrated payload. Initialize it
+     * before the companion creates /data/gta6-fm so startup order is harmless. */
     volatile fm_bridge *b = (volatile fm_bridge *)(uintptr_t)FM_BRIDGE_ADDR;
     const uint64_t magic = __atomic_load_n(&b->magic, __ATOMIC_ACQUIRE);
     if (magic == FM_BRIDGE_MAGIC)
