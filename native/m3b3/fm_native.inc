@@ -1,7 +1,7 @@
 /* Native FM controls for MVFG 0.9. The game-thread pad hook only navigates this
  * model and appends commands to the bounded bridge ring. The menu worker reads
  * the FM snapshot and the existing present path draws the screen. */
-#include "../fm_bridge.h"
+#include "fm_bridge.h"
 #include <sys/stat.h>
 #include <time.h>
 
