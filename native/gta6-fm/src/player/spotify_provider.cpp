@@ -32,6 +32,7 @@
 #include "AccessKeyFetcher.h"
 #include "BellLogger.h"
 #include "CDNAudioFile.h"
+#include "ConstantParameters.h"
 #include "CSpotContext.h"
 #include "HTTPClient.h"
 #include "LoginBlob.h"
@@ -53,11 +54,12 @@ constexpr std::size_t kMaxTracks = 2048;
 constexpr std::size_t kQueueWindow = 100;
 constexpr std::size_t kAppendThreshold = 24;
 constexpr std::size_t kMaxHttpBody = 8 * 1024 * 1024;
-constexpr const char *kClientId = "65b708073fc0480ea92a077233ca87bd";
+constexpr const char *kClientId = cspot::clientId;
 constexpr const char *kSpclient = "https://spclient.wg.spotify.com/";
 
 std::mutex g_cspot_error_mutex;
 std::map<std::string, bool> g_cspot_error_sites;
+std::atomic<bool> g_login5_invalid_credentials{false};
 
 const char *login5_error_name(int code) noexcept {
     switch (code) {
@@ -86,6 +88,8 @@ public:
             login5_code = va_arg(args, int);
             va_end(args);
         }
+        if (login5_code == 1)
+            g_login5_invalid_credentials.store(true, std::memory_order_release);
         std::string site = filename + ":" + std::to_string(line);
         if (login5_code >= 0)
             site += ":login5:" + std::to_string(login5_code);
@@ -1295,6 +1299,7 @@ private:
     }
 
     void run_loop() {
+        g_login5_invalid_credentials.store(false, std::memory_order_release);
         if (!ensure_storage()) {
             set_status(SPOTIFY_STATUS_ERROR, "Private Spotify storage could not be secured");
             return;
@@ -1311,6 +1316,10 @@ private:
         }
 
         while (running_.load(std::memory_order_acquire)) {
+            if (g_login5_invalid_credentials.exchange(false, std::memory_order_acq_rel)) {
+                log("Spotify login5 rejected the saved pairing; clearing it and requesting a fresh pair");
+                reauthorize("Spotify pairing is outdated; pair this PS5 again");
+            }
             Command command{};
             while (commands_.pop(command)) {
                 if (command.generation == generation_.load(std::memory_order_acquire))

@@ -696,6 +696,8 @@ static void scan_categories(void) {
             if (strcasecmp(e->d_name, "themes") == 0) continue;
             if (strcasecmp(e->d_name, "icons") == 0) continue;
             if (strcasecmp(e->d_name, "covers") == 0) continue;
+            /* Spotify owns this private directory for credentials/favorites. */
+            if (strcasecmp(e->d_name, "spotify") == 0) continue;
             char p[512]; snprintf(p, sizeof p, "%s/%s", DIR_, e->d_name);
             struct stat sb; if (stat(p, &sb) == 0 && S_ISDIR(sb.st_mode)) {
                 snprintf(g_cats[g_ncat].name, 32, "%s", e->d_name);
