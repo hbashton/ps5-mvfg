@@ -5,6 +5,7 @@
 #include <cstdlib>   // for free, NULL, realloc, rand
 #include <cstring>
 #include <memory>       // for shared_ptr
+#include <new>          // for bad_alloc
 #include <type_traits>  // for remove_extent_t
 #include <utility>      // for swap
 
@@ -29,57 +30,69 @@ PlaybackState::PlaybackState(std::shared_ptr<cspot::Context> ctx) {
   remoteFrame.state.track.funcs.decode = &TrackReference::pbDecodeTrackList;
   remoteFrame.state.track.arg = &remoteTracks;
 
-  innerFrame.ident = strdup(ctx->config.deviceId.c_str());
-  innerFrame.protocol_version = strdup(protocolVersion);
+  try {
+    auto duplicate = [](const char* value) {
+      char* copy = strdup(value);
+      if (copy == nullptr) throw std::bad_alloc();
+      return copy;
+    };
 
-  // Prepare default state
-  innerFrame.state.has_position_ms = true;
-  innerFrame.state.position_ms = 0;
+    innerFrame.ident = duplicate(ctx->config.deviceId.c_str());
+    innerFrame.protocol_version = duplicate(protocolVersion);
 
-  innerFrame.state.status = PlayStatus_kPlayStatusStop;
-  innerFrame.state.has_status = true;
+    // Prepare default state
+    innerFrame.state.has_position_ms = true;
+    innerFrame.state.position_ms = 0;
 
-  innerFrame.state.position_measured_at = 0;
-  innerFrame.state.has_position_measured_at = true;
+    innerFrame.state.status = PlayStatus_kPlayStatusStop;
+    innerFrame.state.has_status = true;
 
-  innerFrame.state.shuffle = false;
-  innerFrame.state.has_shuffle = true;
+    innerFrame.state.position_measured_at = 0;
+    innerFrame.state.has_position_measured_at = true;
 
-  innerFrame.state.repeat = false;
-  innerFrame.state.has_repeat = true;
+    innerFrame.state.shuffle = false;
+    innerFrame.state.has_shuffle = true;
 
-  innerFrame.device_state.sw_version = strdup(swVersion);
+    innerFrame.state.repeat = false;
+    innerFrame.state.has_repeat = true;
 
-  innerFrame.device_state.is_active = false;
-  innerFrame.device_state.has_is_active = true;
+    innerFrame.device_state.sw_version = duplicate(swVersion);
 
-  innerFrame.device_state.can_play = true;
-  innerFrame.device_state.has_can_play = true;
+    innerFrame.device_state.is_active = false;
+    innerFrame.device_state.has_is_active = true;
 
-  innerFrame.device_state.volume = ctx->config.volume;
-  innerFrame.device_state.has_volume = true;
+    innerFrame.device_state.can_play = true;
+    innerFrame.device_state.has_can_play = true;
 
-  innerFrame.device_state.name = strdup(ctx->config.deviceName.c_str());
+    innerFrame.device_state.volume = ctx->config.volume;
+    innerFrame.device_state.has_volume = true;
 
-  // Prepare player's capabilities
-  addCapability(CapabilityType_kCanBePlayer, 1);
-  addCapability(CapabilityType_kDeviceType, 4);
-  addCapability(CapabilityType_kGaiaEqConnectId, 1);
-  addCapability(CapabilityType_kSupportsLogout, 0);
-  addCapability(CapabilityType_kSupportsPlaylistV2, 1);
-  addCapability(CapabilityType_kIsObservable, 1);
-  addCapability(CapabilityType_kVolumeSteps, 64);
-  addCapability(CapabilityType_kSupportedContexts, -1,
-                std::vector<std::string>({"album", "playlist", "search",
-                                          "inbox", "toplist", "starred",
-                                          "publishedstarred", "track"}));
-  addCapability(CapabilityType_kSupportedTypes, -1,
-                std::vector<std::string>(
-                    {"audio/track", "audio/episode", "audio/episode+track"}));
-  // however many were actually added: a hardcoded count silently drops the
-  // capabilities past it, which is how kSupportedTypes stopped being sent when
-  // kSupportsPlaylistV2 was inserted above
-  innerFrame.device_state.capabilities_count = capabilityIndex;
+    innerFrame.device_state.name = duplicate(ctx->config.deviceName.c_str());
+
+    // Prepare player's capabilities
+    addCapability(CapabilityType_kCanBePlayer, 1);
+    addCapability(CapabilityType_kDeviceType, 4);
+    addCapability(CapabilityType_kGaiaEqConnectId, 1);
+    addCapability(CapabilityType_kSupportsLogout, 0);
+    addCapability(CapabilityType_kSupportsPlaylistV2, 1);
+    addCapability(CapabilityType_kIsObservable, 1);
+    addCapability(CapabilityType_kVolumeSteps, 64);
+    addCapability(CapabilityType_kSupportedContexts, -1,
+                  std::vector<std::string>({"album", "playlist", "search",
+                                            "inbox", "toplist", "starred",
+                                            "publishedstarred", "track"}));
+    addCapability(CapabilityType_kSupportedTypes, -1,
+                  std::vector<std::string>(
+                      {"audio/track", "audio/episode", "audio/episode+track"}));
+    // however many were actually added: a hardcoded count silently drops the
+    // capabilities past it, which is how kSupportedTypes stopped being sent when
+    // kSupportsPlaylistV2 was inserted above
+    innerFrame.device_state.capabilities_count = capabilityIndex;
+  } catch (...) {
+    pb_release(Frame_fields, &innerFrame);
+    pb_release(Frame_fields, &remoteFrame);
+    throw;
+  }
 }
 
 PlaybackState::~PlaybackState() {
