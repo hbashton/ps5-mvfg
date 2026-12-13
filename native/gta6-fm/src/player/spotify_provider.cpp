@@ -856,6 +856,7 @@ private:
             return;
         }
         const bool should_play = !context_uri_.empty() &&
+            running_.load(std::memory_order_acquire) &&
             desired_active_.load(std::memory_order_acquire) &&
             !desired_paused_.load(std::memory_order_acquire) && !transport_blocked_;
         const bool dirty = transport_dirty_.exchange(false, std::memory_order_acq_rel);
