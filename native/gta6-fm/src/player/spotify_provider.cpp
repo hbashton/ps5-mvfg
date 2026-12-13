@@ -54,7 +54,7 @@ constexpr std::size_t kMaxTracks = 2048;
 constexpr std::size_t kQueueWindow = 100;
 constexpr std::size_t kAppendThreshold = 24;
 constexpr std::size_t kMaxHttpBody = 8 * 1024 * 1024;
-constexpr const char *kClientId = cspot::clientId;
+const char *const kClientId = cspot::clientId;
 constexpr const char *kSpclient = "https://spclient.wg.spotify.com/";
 
 std::mutex g_cspot_error_mutex;
