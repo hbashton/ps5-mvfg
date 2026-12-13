@@ -2188,7 +2188,7 @@ int main(void) {
     if (game_install_caves() == 0) {
         int co = game_coexist_info();
         if (co & 1) L("game: coexistence — VI-Patch detected, reusing caves");
-        if (co & 2) L("game: coexistence — MVFG detected, clone relocated, caves skipped");
+        if (co & 2) L("game: coexistence — MVFG detected, isolated clone and MVFG-safe audio hook requested");
         L("game: radio wheel + caves installed");
         game_dump_stations();
         notify(co ? "FM injected (coexist)" : "FM injected");

@@ -66,6 +66,9 @@ _Static_assert(CLONE_BYTES == AS_OFF + AS_MAX, "FM station clone layout must mat
 #define CAVE_OFF    0x8F6B700u
 #define S_SITE      0x669FC2Au
 #define S_CAVE      0x8F6B780u
+#define MVFG_SILENT_CAVE_START 0x8F60000u
+#define MVFG_SILENT_CAVE_END   0x8F6A000u
+#define MVFG_SILENT_STUB_SIZE  27u
 #define REQP        0xE7C6F00u
 #define REQV        0xE7C6F08u
 #define S_ON        0xE7C6F20u
@@ -91,6 +94,10 @@ static uint64_t g_obj;
 static uint64_t g_dmap, g_cr3;
 static int g_caves_installed;
 static int g_offcave_installed;
+static int g_mvfg_silent_installed;
+static int g_mvfg_silent_owned;
+static uint32_t g_mvfg_silent_cave_rva;
+static uint8_t g_mvfg_silent_site[8];
 static int g_cap_installed;
 static uint64_t g_cap_tobj;
 static uint8_t g_cap_site_bak[8];
@@ -104,6 +111,7 @@ int sceKernelGetAppInfo(int pid, void *info);
 static void game_ui_entry(void);
 static void game_cap_install(void);
 static void pad_dmap_resolve(void);
+static int game_mvfg_silent_install(void);
 
 // Coexistence: detected state of other payloads
 static int g_vipatch_detected;    // 1 = VI-Patch is running
@@ -831,6 +839,182 @@ static uint64_t scan_emitters(uint64_t want) {
 
 // ---- cave installation ----
 
+static int game_rva_rel32(uint32_t target, uint32_t next, int32_t *rel) {
+    const int64_t delta = (int64_t)target - (int64_t)next;
+    if (!rel || delta < INT32_MIN || delta > INT32_MAX) return -1;
+    *rel = (int32_t)delta;
+    return 0;
+}
+
+/* Relocated MVFG-safe form of SKIP_CAVE. It reproduces the original mov/call
+ * sequence for every station except our clone, whose game audio helper is
+ * bypassed. The clone's first qword is its own address, so this needs no
+ * MVFG-owned flag/counter in the shared BSS page. */
+static int game_mvfg_silent_build(uint32_t cave_rva, uint8_t stub[MVFG_SILENT_STUB_SIZE]) {
+    int32_t clone_rel, custom_rel, call_rel, back_rel, original_call;
+    memcpy(&original_call, S_ORIG + 4, sizeof original_call);
+    const int64_t helper_target = (int64_t)S_SITE + sizeof S_ORIG + (int64_t)original_call;
+    if (helper_target < 0 || helper_target > UINT32_MAX ||
+        game_rva_rel32(FM_CLONE_RVA, cave_rva + 10u, &clone_rel) ||
+        game_rva_rel32(S_SITE + 8u, cave_rva + 17u, &custom_rel) ||
+        game_rva_rel32((uint32_t)helper_target, cave_rva + 22u, &call_rel) ||
+        game_rva_rel32(S_SITE + 8u, cave_rva + MVFG_SILENT_STUB_SIZE, &back_rel))
+        return -1;
+
+    memcpy(stub, S_ORIG, 3);                         /* mov rdi,r15 */
+    stub[3] = 0x48; stub[4] = 0x3b; stub[5] = 0x3d; /* cmp rdi,[rip+disp32] */
+    memcpy(stub + 6, &clone_rel, sizeof clone_rel);
+    stub[10] = 0x75; stub[11] = 0x05;                /* jne normal_call */
+    stub[12] = 0xe9;                                /* custom: skip helper */
+    memcpy(stub + 13, &custom_rel, sizeof custom_rel);
+    stub[17] = 0xe8;                                /* non-custom: original call */
+    memcpy(stub + 18, &call_rel, sizeof call_rel);
+    stub[22] = 0xe9;                                /* continue after replaced bytes */
+    memcpy(stub + 23, &back_rel, sizeof back_rel);
+    return 0;
+}
+
+static int game_mvfg_silent_reuse(const uint8_t site[8]) {
+    if (!site || site[0] != 0xe9 || site[5] != 0x90 || site[6] != 0x90 || site[7] != 0x90)
+        return 0;
+
+    int32_t site_rel;
+    memcpy(&site_rel, site + 1, sizeof site_rel);
+    const int64_t target = (int64_t)S_SITE + 5 + (int64_t)site_rel;
+    if (target < MVFG_SILENT_CAVE_START ||
+        target + MVFG_SILENT_STUB_SIZE > MVFG_SILENT_CAVE_END)
+        return 0;
+
+    const uint32_t cave_rva = (uint32_t)target;
+    uint8_t expected[MVFG_SILENT_STUB_SIZE], actual[MVFG_SILENT_STUB_SIZE];
+    if (game_mvfg_silent_build(cave_rva, expected) ||
+        prw(g_base + cave_rva, actual, sizeof actual, 0) ||
+        memcmp(expected, actual, sizeof expected))
+        return 0;
+
+    memcpy(g_mvfg_silent_site, site, sizeof g_mvfg_silent_site);
+    g_mvfg_silent_cave_rva = cave_rva;
+    g_mvfg_silent_installed = 1;
+    g_mvfg_silent_owned = 0;
+    L("game_caves: reusing compatible MVFG silent-audio hook at %x", cave_rva);
+    return 1;
+}
+
+static int game_mvfg_silent_install(void) {
+    if (!game_mvfg_clone_storage_ready() || !game_mvfg_clone_is_valid()) {
+        L("game_caves: MVFG clone is not ready; silent-audio hook not installed");
+        return -1;
+    }
+
+    uint8_t site[8];
+    if (prw(g_base + S_SITE, site, sizeof site, 0)) {
+        L("game_caves: MVFG silent-audio site unreadable");
+        return -1;
+    }
+    if (memcmp(site, S_ORIG, sizeof site)) {
+        if (game_mvfg_silent_reuse(site)) return 0;
+        L("game_caves: MVFG silent-audio site is not original or a compatible FM hook; leaving it untouched");
+        return -1;
+    }
+
+    uint32_t cave_start = MVFG_SILENT_CAVE_START;
+    /* game_cap_install reserves a full 256-byte slot, including its optional
+     * standalone trampoline. Keep this stub outside that slot. */
+    if (g_cap_installed == 1 && g_cap_cave_rva >= cave_start &&
+        g_cap_cave_rva < MVFG_SILENT_CAVE_END) {
+        if (g_cap_cave_rva > MVFG_SILENT_CAVE_END - 256u) {
+            L("game_caves: MVFG name-capture slot leaves no room for audio stub");
+            return -1;
+        }
+        cave_start = g_cap_cave_rva + 256u;
+    }
+
+    uint32_t cave_rva = 0;
+    if (scan_free(cave_start, MVFG_SILENT_CAVE_END, MVFG_SILENT_STUB_SIZE, &cave_rva)) {
+        L("game_caves: no free MVFG-safe space for silent-audio stub");
+        return -1;
+    }
+
+    uint8_t stub[MVFG_SILENT_STUB_SIZE], current[MVFG_SILENT_STUB_SIZE];
+    if (game_mvfg_silent_build(cave_rva, stub) ||
+        prw(g_base + cave_rva, current, sizeof current, 0)) {
+        L("game_caves: MVFG silent-audio stub preparation failed");
+        return -1;
+    }
+    for (size_t i = 0; i < sizeof current; i++) {
+        if (current[i]) {
+            L("game_caves: MVFG silent-audio cave changed during allocation");
+            return -1;
+        }
+    }
+    if (prw(g_base + cave_rva, stub, sizeof stub, 1) ||
+        prw(g_base + cave_rva, current, sizeof current, 0) ||
+        memcmp(stub, current, sizeof stub)) {
+        L("game_caves: MVFG silent-audio stub write/readback failed");
+        return -1;
+    }
+
+    /* The site can be modified by another payload after our initial read. */
+    if (prw(g_base + S_SITE, site, sizeof site, 0) || memcmp(site, S_ORIG, sizeof site)) {
+        L("game_caves: MVFG silent-audio site changed before install; leaving it untouched");
+        return -1;
+    }
+
+    int32_t site_rel;
+    if (game_rva_rel32(cave_rva, S_SITE + 5u, &site_rel)) {
+        L("game_caves: MVFG silent-audio cave is outside rel32 range");
+        return -1;
+    }
+    uint8_t patch[8] = { 0xe9, 0, 0, 0, 0, 0x90, 0x90, 0x90 };
+    memcpy(patch + 1, &site_rel, sizeof site_rel);
+    const int site_write_rc = prw(g_base + S_SITE, patch, sizeof patch, 1);
+    uint8_t verify[8];
+    if (prw(g_base + S_SITE, verify, sizeof verify, 0)) {
+        memcpy(g_mvfg_silent_site, patch, sizeof patch);
+        g_mvfg_silent_cave_rva = cave_rva;
+        g_mvfg_silent_installed = 1;
+        g_mvfg_silent_owned = 1;
+        L("game_caves: MVFG silent-audio site is unreadable after write; shutdown will attempt restoration");
+        return -1;
+    }
+    if (memcmp(verify, patch, sizeof patch)) {
+        /* Remember any partial write that contains only bytes from the old or
+         * new instruction, then make a best-effort rollback immediately. */
+        int ours = 1, changed = 0;
+        for (size_t i = 0; i < sizeof verify; i++) {
+            if (verify[i] != S_ORIG[i] && verify[i] != patch[i]) ours = 0;
+            if (verify[i] != S_ORIG[i]) changed = 1;
+        }
+        if (ours && changed) {
+            memcpy(g_mvfg_silent_site, verify, sizeof g_mvfg_silent_site);
+            g_mvfg_silent_cave_rva = cave_rva;
+            g_mvfg_silent_installed = 1;
+            g_mvfg_silent_owned = 1;
+            if (!prw(g_base + S_SITE, (void *)S_ORIG, sizeof S_ORIG, 1)) {
+                uint8_t restored[8];
+                if (!prw(g_base + S_SITE, restored, sizeof restored, 0) &&
+                    !memcmp(restored, S_ORIG, sizeof S_ORIG)) {
+                    g_mvfg_silent_installed = 0;
+                    g_mvfg_silent_owned = 0;
+                    g_mvfg_silent_cave_rva = 0;
+                }
+            }
+        }
+        L("game_caves: MVFG silent-audio site readback failed");
+        return -1;
+    }
+
+    memcpy(g_mvfg_silent_site, patch, sizeof patch);
+    g_mvfg_silent_cave_rva = cave_rva;
+    g_mvfg_silent_installed = 1;
+    g_mvfg_silent_owned = 1;
+    if (site_write_rc)
+        L("game_caves: MVFG silent-audio site write returned an error, but readback matches");
+    L("game_caves: MVFG silent-audio hook installed at %x for clone %llx",
+      cave_rva, (unsigned long long)g_clone);
+    return 0;
+}
+
 int game_install_caves(void) {
     if (g_pid < 0 || !g_obj) { L("game_caves: no game/obj"); return -1; }
     g_cr3 = proc_cr3(g_pid);
@@ -838,9 +1022,9 @@ int game_install_caves(void) {
 
     if (g_mvfg_detected) {
         pad_dmap_resolve();
-        L("game_caves: MVFG owns cave region, skipping cave installation");
-        L("game_caves: running without silent-audio and radio-off detection");
         game_cap_install();
+        if (game_mvfg_silent_install())
+            L("game_caves: MVFG silent-audio suppression unavailable; game station audio may overlap FM");
         return 0;
     }
 
@@ -981,6 +1165,35 @@ int game_station_is_custom(void) {
 
 void game_cleanup_caves(void) {
     if (g_pid < 0 || !g_cr3) return;
+    if (g_mvfg_silent_installed) {
+        if (!g_mvfg_silent_owned) {
+            L("game_caves: compatible MVFG silent-audio hook is externally owned; leaving it installed");
+        } else {
+            uint8_t site[8];
+            if (!prw(g_base + S_SITE, site, sizeof site, 0) &&
+                !memcmp(site, g_mvfg_silent_site, sizeof site)) {
+                if (!prw(g_base + S_SITE, (void *)S_ORIG, sizeof S_ORIG, 1)) {
+                    uint8_t verify[8];
+                    if (!prw(g_base + S_SITE, verify, sizeof verify, 0) &&
+                        !memcmp(verify, S_ORIG, sizeof S_ORIG)) {
+                        /* Let any thread already inside the old stub finish.
+                         * Leave the unreachable code bytes intact for safety. */
+                        usleep(200000);
+                        L("game_caves: MVFG silent-audio hook at %x removed", g_mvfg_silent_cave_rva);
+                    } else {
+                        L("game_caves: MVFG silent-audio site restore could not be verified");
+                    }
+                } else {
+                    L("game_caves: MVFG silent-audio site restore failed");
+                }
+            } else {
+                L("game_caves: MVFG silent-audio site changed by another payload; leaving it untouched");
+            }
+        }
+        g_mvfg_silent_installed = 0;
+        g_mvfg_silent_owned = 0;
+        g_mvfg_silent_cave_rva = 0;
+    }
     if (g_ext_caves) { L("game_caves: external caves, skipping cleanup"); return; }
     if (g_caves_installed) {
         uint32_t off = 0;

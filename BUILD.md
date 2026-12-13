@@ -105,6 +105,12 @@ on, and GTA6-FM's Custom station is selected. Turning the game radio off, choosi
 vehicle, suspending GTA VI on the PS5 home screen, or losing a valid game-state read pauses the stream. The user pause
 control remains independent.
 
+In MVFG mode, GTA6-FM installs a relocated, clone-aware audio hook at the known game call site. It bypasses the
+game's original audio helper only when that helper is processing GTA6-FM's isolated Custom station clone; all other
+stations follow the original call path. The hook uses free bytes below MVFG's reserved cave range and does not write
+MVFG's shared flags or counters. If the station clone is invalid, the expected game bytes have changed, or no safe
+cave is available, it leaves the hook site untouched and logs that the original station audio may overlap.
+
 In MVFG coexistence mode, GTA6-FM's legacy menu and widget drawing are disabled so they cannot enter the old overlay
 path. The native MVFG menu currently exposes playback, playlist, volume, shuffle, and library refresh controls; the
 FM widget is not rendered by this integration.
