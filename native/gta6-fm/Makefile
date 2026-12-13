@@ -11,6 +11,7 @@ OUT     := gta6fm.elf
 SPOTIFY_BUILD := build/spotify
 SPOTIFY_DEPS := $(SPOTIFY_BUILD)/.deps.stamp
 MDNSSVC := third_party/cspot/cspot/bell/external/mdnssvc
+MBEDTLS_VERSION := 3.6.4
 SPOTIFY_INCLUDES := \
 	-Ithird_party/cspot/cspot/include \
 	-Ithird_party/cspot/generated \
@@ -21,7 +22,8 @@ SPOTIFY_INCLUDES := \
 	-Ithird_party/cspot/cspot/bell/external/nlohmann_json/include \
 	-Ithird_party/cspot/cspot/bell/external/tremor \
 	-Ithird_party/cspot/cspot/bell/external/civetweb/include \
-	-Ithird_party/spot5-home
+	-Ithird_party/spot5-home \
+	-I.deps/spotify/mbedtls-$(MBEDTLS_VERSION)/include
 SPOTIFY_OBJECTS := $(SPOTIFY_BUILD)/spotify_provider.o \
 	$(SPOTIFY_BUILD)/spotify_pairing.o \
 	$(SPOTIFY_BUILD)/spot5_home.o \
