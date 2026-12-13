@@ -29,6 +29,7 @@
 #include <sys/stat.h>
 
 #include "AccessKeyFetcher.h"
+#include "BellLogger.h"
 #include "CDNAudioFile.h"
 #include "CSpotContext.h"
 #include "HTTPClient.h"
@@ -52,6 +53,22 @@ constexpr std::size_t kAppendThreshold = 24;
 constexpr std::size_t kMaxHttpBody = 8 * 1024 * 1024;
 constexpr const char *kClientId = "65b708073fc0480ea92a077233ca87bd";
 constexpr const char *kSpclient = "https://spclient.wg.spotify.com/";
+
+class SilentCSpotLogger final : public bell::AbstractLogger {
+public:
+    void debug(std::string, int, std::string, const char *, ...) override {}
+    void error(std::string, int, std::string, const char *, ...) override {}
+    void info(std::string, int, std::string, const char *, ...) override {}
+};
+
+SilentCSpotLogger g_silent_cspot_logger;
+
+void ensure_cspot_logger() noexcept {
+    /* CSpot's logging macro calls its process-global logger unconditionally.
+       GTA6-FM does not expose CSpot log output: that output can include
+       private playback/session details, so install a silent logger first. */
+    bell::bellGlobalLogger = &g_silent_cspot_logger;
+}
 
 enum class CommandType : std::uint32_t {
     menu_open, refresh, retry_pairing, load_context, favorite, active,
@@ -1081,7 +1098,8 @@ private:
     }
 
     void run() noexcept {
-        log("Spotify diagnostic build: session checkpoints enabled");
+        ensure_cspot_logger();
+        log("Spotify diagnostic build: session checkpoints enabled; CSpot logging muted");
         try {
             run_loop();
         } catch (const std::bad_alloc &) {
