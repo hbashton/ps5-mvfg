@@ -4,6 +4,10 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 #define SPOTIFY_CONTEXT_CAP 16
 #define SPOTIFY_URI_BYTES 128
 #define SPOTIFY_NAME_BYTES 80
@@ -62,3 +66,7 @@ void spotify_provider_previous(void);
 void spotify_provider_set_shuffle(int shuffle);
 size_t spotify_provider_read_pcm(int16_t *stereo, size_t max_frames);
 void spotify_provider_get_snapshot(spotify_provider_snapshot *snapshot);
+
+#ifdef __cplusplus
+}
+#endif
