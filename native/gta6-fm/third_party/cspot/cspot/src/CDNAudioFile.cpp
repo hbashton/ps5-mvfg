@@ -42,7 +42,7 @@ void CDNAudioFile::seek(size_t newPos) {
 }
 
 void CDNAudioFile::openStream() {
-  CSPOT_LOG(info, "Opening HTTP stream to %s", this->cdnUrl.c_str());
+  CSPOT_LOG(info, "Opening Spotify CDN audio stream");
 
   // Open connection, read first 128 bytes
   this->httpConnection = bell::HTTPClient::get(

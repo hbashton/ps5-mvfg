@@ -323,7 +323,7 @@ void QueuedTrack::stepLoadCDNUrl(const std::string& accessKey) {
     cdnUrl = jsonResult["cdnurl"][0];
 #endif
 
-    CSPOT_LOG(info, "Received CDN URL, %s", cdnUrl.c_str());
+    CSPOT_LOG(info, "Spotify CDN URL resolved");
     state = State::READY;
     loadedSemaphore->give();
   } catch (...) {
