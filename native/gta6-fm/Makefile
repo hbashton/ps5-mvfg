@@ -3,7 +3,7 @@ ifeq ($(SDK),)
 SDK     := /home/sam/PS5_PayloadSDK
 endif
 CC      := $(SDK)/bin/prospero-clang
-CXX     := $(SDK)/bin/prospero-clang
+CXX     := $(SDK)/bin/prospero-clang++
 CFLAGS  := -target x86_64-sie-ps5 -O2 -Wall -Wextra -Wno-unused-parameter
 CXXFLAGS := $(CFLAGS) -std=c++17 -fexceptions -frtti -ffunction-sections -fdata-sections
 

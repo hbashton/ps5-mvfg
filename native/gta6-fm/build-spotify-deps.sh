@@ -7,7 +7,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SDK="${SDK:-${PS5_PAYLOAD_SDK:-}}"
 [[ -n "$SDK" ]] || { echo "Set SDK or PS5_PAYLOAD_SDK to the PS5 Payload SDK" >&2; exit 2; }
 CC="${CC:-$SDK/bin/prospero-clang}"
-CXX="${CXX:-$SDK/bin/prospero-clang}"
+CXX="${CXX:-$SDK/bin/prospero-clang++}"
 AR="${AR:-llvm-ar}"
 VENDOR="$ROOT/third_party/cspot"
 CSPOT="$VENDOR/cspot"
