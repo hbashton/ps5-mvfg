@@ -95,8 +95,8 @@ $(OUT): src/player/radio.c src/player/decoders.c src/player/stream.c src/player/
 		src/svc/svc_inject.c \
 		$(SPOTIFY_OBJECTS) \
 		-Wl,--start-group $(SPOTIFY_BUILD)/libcspot.a $(SPOTIFY_BUILD)/libmbedtls.a \
-			$(SDK)/target/lib/libc++.a $(SDK)/target/lib/libc++abi.a $(SDK)/target/lib/libunwind.a \
-		-Wl,--end-group -lkernel_sys -lpthread -lkernel -lm
+		$(SDK)/target/lib/libc++.a $(SDK)/target/lib/libc++abi.a $(SDK)/target/lib/libunwind.a \
+		-Wl,--end-group -lkernel_sys -lpthread -lkernel
 
 $(OUT): | spotify-deps src/svc/mdns_helper.elf
 
