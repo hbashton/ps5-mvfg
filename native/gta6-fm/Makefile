@@ -5,7 +5,7 @@ endif
 CC      := $(SDK)/bin/prospero-clang
 CXX     := $(SDK)/bin/prospero-clang++
 CFLAGS  := -target x86_64-sie-ps5 -O2 -Wall -Wextra -Wno-unused-parameter
-CXXFLAGS := $(CFLAGS) -std=c++17 -fexceptions -frtti -ffunction-sections -fdata-sections
+CXXFLAGS := $(CFLAGS) -std=c++17 -fexceptions -frtti -ffunction-sections -fdata-sections -DBELL_DISABLE_FMT
 
 OUT     := gta6fm.elf
 SPOTIFY_BUILD := build/spotify
