@@ -37,6 +37,7 @@
 #define MB_L1 0x400u
 #define MB_R1 0x800u
 #define MB_CIRCLE 0x2000u
+#define MB_TRIANGLE 0x1000u
 #define MB_CROSS 0x4000u
 #define MB_TOUCHPAD 0x100000u
 #define MENU_COMBO (MB_L1 | MB_R1 | MB_TOUCHPAD)

@@ -58,12 +58,67 @@ static void fm_native_init(void)
         return;
     }
     flog("/data/ps5-framegen-logs/ps5-worker.txt",
-         "fm: v2 bridge initialized at %#llx (%u bytes); waiting for GTA6-FM\n",
+         "fm: v3 bridge initialized at %#llx (%u bytes); waiting for GTA6-FM\n",
          (unsigned long long)FM_BRIDGE_ADDR, (unsigned)sizeof(fm_bridge));
 }
 
 static void fm_native_build_model(void)
 {
+    const fm_bridge_state s = g_fm_state;
+    if (s.flags & FM_FLAG_PICKER_OPEN)
+    {
+        int visible = 0;
+        if (s.picker_start < s.picker_count)
+        {
+            const uint32_t left = s.picker_count - s.picker_start;
+            visible = (int)(left < FM_PICKER_VISIBLE ? left : FM_PICKER_VISIBLE);
+        }
+        for (int i = 0; i < visible; i++)
+        {
+            md_item row = {};
+            row.icon = i == (int)s.picker_selected - (int)s.picker_start ? "›" : "♪";
+            row.label = s.picker_items[i][0] ? s.picker_items[i] : "Spotify source";
+            row.nvals = 0;
+            if (s.flags & FM_FLAG_REMOVE_CONFIRM)
+                row.help = "Cross confirms station removal · Circle cancels";
+            else if (s.flags & FM_FLAG_SPOTIFY_REAUTHORIZE)
+                row.help = "Spotify needs pairing again · choose Refresh to pair";
+            else if (s.flags & FM_FLAG_SPOTIFY_PAIRING)
+                row.help = "Pair GTA6-FM from the Spotify phone app on this network";
+            else if (s.flags & FM_FLAG_SPOTIFY_DISCONNECTED)
+                row.help = "Spotify is disconnected · choose Refresh to reconnect";
+            else if (s.flags & FM_FLAG_SPOTIFY_ERROR)
+                row.help = s.detail[0] ? s.detail : "Spotify needs attention · choose Refresh to retry or pair";
+            else if (s.picker_flags & FM_PICKER_FLAG_STATION)
+                row.help = "Cross selects · Triangle removes after confirmation";
+            else if (s.picker_flags & FM_PICKER_FLAG_FAVORITE)
+                row.help = "Cross plays · Triangle removes this local favorite";
+            else if (s.picker_flags & FM_PICKER_FLAG_RECENT)
+                row.help = "Cross plays and saves · Circle returns";
+            else
+                row.help = "Cross selects · Circle returns";
+            row.info = true;
+            g_md_fm_rows[i] = row;
+        }
+        if (!visible)
+        {
+            md_item row = {};
+            row.icon = "♪";
+            row.label = "No sources available";
+            row.nvals = 0;
+            row.help = s.detail[0] ? s.detail : "Circle returns to FM controls";
+            row.info = true;
+            g_md_fm_rows[0] = row;
+            visible = 1;
+        }
+        g_md_fm_count = visible;
+        const int selected_row = (int)s.picker_selected - (int)s.picker_start;
+        g_menu_sel = selected_row >= 0 && selected_row < visible ? selected_row : 0;
+        g_md_fm_picker_open = true;
+        g_fm_model_changed = true;
+        return;
+    }
+    g_md_fm_picker_open = false;
     static const char *const labels[MD_MAX_ITEMS] = {
         "Now playing", "Playlist", "Playback", "Previous", "Next", "Volume", "Order", "Refresh library"};
     static const char *const icons[MD_MAX_ITEMS] = {"♪", "▣", "▶", "◀", "▶", "▤", "↻", "⚙"};
@@ -75,12 +130,23 @@ static void fm_native_build_model(void)
         "Play the next item in the current playlist.",
         "Left / right changes volume by five percent.",
         "Cross, left, or right toggles shuffle for the playlist.",
-        "Rescan GTA6-FM files and stations.txt after the current item stops."};
+        "Rescan local files, stations, and Spotify contexts."};
 
-    const fm_bridge_state s = g_fm_state;
     snprintf(g_fm_value[0], sizeof g_fm_value[0], "%s", s.title[0] ? s.title : "Connecting to GTA6-FM");
     snprintf(g_fm_value[1], sizeof g_fm_value[1], "%s", s.category[0] ? s.category : "NO PLAYLIST");
-    if (s.flags & FM_FLAG_CUSTOM_ACTIVE)
+    if (s.flags & FM_FLAG_SPOTIFY_REAUTHORIZE)
+        snprintf(g_fm_help_now, sizeof g_fm_help_now, "Spotify needs pairing again · Cross Retry on Refresh");
+    else if (s.flags & FM_FLAG_SPOTIFY_DISCONNECTED)
+        snprintf(g_fm_help_now, sizeof g_fm_help_now, "Spotify is disconnected · open Playlist to choose another source");
+    else if (s.flags & FM_FLAG_SPOTIFY_PAIRING)
+        snprintf(g_fm_help_now, sizeof g_fm_help_now, "Pair GTA6-FM from Spotify on a phone on the same network");
+    else if ((s.flags & FM_FLAG_SPOTIFY_READY) && strcmp(s.category, "Spotify") == 0)
+        snprintf(g_fm_help_now, sizeof g_fm_help_now, "Spotify Premium connected · %s", s.detail);
+    else if ((s.flags & FM_FLAG_SPOTIFY_ERROR) && strcmp(s.category, "Spotify") == 0)
+        snprintf(g_fm_help_now, sizeof g_fm_help_now, "Spotify needs attention · %s", s.detail);
+    else if (strcmp(s.category, "Spotify") == 0)
+        snprintf(g_fm_help_now, sizeof g_fm_help_now, "Spotify · %s", s.detail);
+    else if (s.flags & FM_FLAG_CUSTOM_ACTIVE)
         snprintf(g_fm_help_now, sizeof g_fm_help_now, "Game radio: Custom active · %s", s.detail);
     else if (s.flags & FM_FLAG_IN_VEHICLE)
         snprintf(g_fm_help_now, sizeof g_fm_help_now, "Game radio: off or another station · %s", s.detail);
@@ -96,7 +162,11 @@ static void fm_native_build_model(void)
     g_fm_value[4][0] = 0;
     snprintf(g_fm_value[5], sizeof g_fm_value[5], "%d%%", s.volume);
     snprintf(g_fm_value[6], sizeof g_fm_value[6], "%s", (s.flags & FM_FLAG_SHUFFLE) ? "SHUFFLE" : "IN ORDER");
-    if (s.track_count > 0)
+    if ((s.flags & (FM_FLAG_SPOTIFY_REAUTHORIZE | FM_FLAG_SPOTIFY_ERROR |
+                    FM_FLAG_SPOTIFY_DISCONNECTED)) && strcmp(s.category, "Spotify") == 0)
+        snprintf(g_fm_value[7], sizeof g_fm_value[7], "%s",
+                 (s.flags & FM_FLAG_SPOTIFY_REAUTHORIZE) ? "PAIR AGAIN" : "RETRY / PAIR");
+    else if (s.track_count > 0)
         snprintf(g_fm_value[7], sizeof g_fm_value[7], "%d ITEMS", s.track_count);
     else
         snprintf(g_fm_value[7], sizeof g_fm_value[7], "RESCAN");
@@ -145,7 +215,7 @@ static void fm_native_poll(void)
     {
         __atomic_store_n(&g_fm_ready, ready, __ATOMIC_RELEASE);
         g_menu_change++;
-        flog("/data/ps5-framegen-logs/ps5-worker.txt", "fm: v2 backend %s\n", ready ? "ready" : "lost");
+        flog("/data/ps5-framegen-logs/ps5-worker.txt", "fm: v3 backend %s\n", ready ? "ready" : "lost");
     }
 
     bool copied = false;
@@ -165,6 +235,8 @@ static void fm_native_poll(void)
             snapshot.title[sizeof(snapshot.title) - 1] = 0;
             snapshot.category[sizeof(snapshot.category) - 1] = 0;
             snapshot.detail[sizeof(snapshot.detail) - 1] = 0;
+            for (unsigned i = 0; i < FM_PICKER_VISIBLE; i++)
+                snapshot.picker_items[i][FM_PICKER_NAME_BYTES - 1] = 0;
             if (after != g_fm_state_seen)
             {
                 g_fm_state = snapshot;
@@ -249,6 +321,22 @@ static void fm_native_toggle(void)
 
 static void fm_native_input(uint32_t pressed, uint32_t nav)
 {
+    if (g_fm_state.flags & FM_FLAG_PICKER_OPEN)
+    {
+        uint32_t command = FM_CMD_NONE;
+        int32_t arg = 0;
+        if (nav & MB_UP) command = FM_CMD_PICKER_MOVE, arg = -1;
+        else if (nav & MB_DOWN) command = FM_CMD_PICKER_MOVE, arg = 1;
+        if (pressed & MB_CIRCLE)
+            command = (g_fm_state.flags & FM_FLAG_REMOVE_CONFIRM) ? FM_CMD_PICKER_CANCEL : FM_CMD_PICKER_BACK;
+        else if (pressed & MB_TRIANGLE)
+            command = FM_CMD_PICKER_REMOVE;
+        else if (pressed & MB_CROSS)
+            command = (g_fm_state.flags & FM_FLAG_REMOVE_CONFIRM) ? FM_CMD_PICKER_CONFIRM : FM_CMD_PICKER_SELECT;
+        if (command != FM_CMD_NONE && !fm_native_send(command, arg))
+            g_menu_change++;
+        return;
+    }
     const int count = g_md_fm_count;
     if (count <= 0)
         return;
@@ -266,7 +354,9 @@ static void fm_native_input(uint32_t pressed, uint32_t nav)
     const int selected = g_menu_sel;
     uint32_t command = FM_CMD_NONE;
     int32_t arg = 0;
-    if (selected == 1 && (pressed & (MB_LEFT | MB_RIGHT | MB_CROSS)))
+    if (selected == 1 && (pressed & MB_CROSS))
+        command = FM_CMD_SOURCE_PICKER_OPEN;
+    else if (selected == 1 && (pressed & (MB_LEFT | MB_RIGHT)))
         command = FM_CMD_CATEGORY_DELTA, arg = (pressed & MB_LEFT) ? -1 : 1;
     else if (selected == 5 && (pressed & (MB_LEFT | MB_RIGHT)))
         command = FM_CMD_VOLUME_DELTA, arg = (pressed & MB_RIGHT) ? 5 : -5;
@@ -281,7 +371,13 @@ static void fm_native_input(uint32_t pressed, uint32_t nav)
         case 4: command = FM_CMD_NEXT; break;
         case 5: command = FM_CMD_VOLUME_DELTA, arg = 5; break;
         case 6: command = FM_CMD_TOGGLE_SHUFFLE; break;
-        case 7: command = FM_CMD_REFRESH; break;
+        case 7:
+            command = (g_fm_state.flags & (FM_FLAG_SPOTIFY_REAUTHORIZE |
+                                           FM_FLAG_SPOTIFY_DISCONNECTED |
+                                           FM_FLAG_SPOTIFY_ERROR)) &&
+                      strcmp(g_fm_state.category, "Spotify") == 0
+                ? FM_CMD_SPOTIFY_RETRY : FM_CMD_REFRESH;
+            break;
         default: break;
         }
     }

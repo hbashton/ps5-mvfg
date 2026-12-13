@@ -7,7 +7,7 @@
 #define FM_BRIDGE_MAGIC UINT64_C(0x4742444d46365347) /* "GS6FMDBG" */
 #define FM_LAYER_MAGIC UINT64_C(0x5259414c4d465347)  /* "GSFMLAYR" */
 
-#define FM_BRIDGE_ABI 2u
+#define FM_BRIDGE_ABI 3u
 #define FM_BRIDGE_RESERVED_BYTES 0x800u
 
 #define FM_CAP_NATIVE_MENU (1u << 0)
@@ -26,6 +26,15 @@
 #define FM_TITLE_BYTES 128u
 #define FM_CATEGORY_BYTES 48u
 #define FM_DETAIL_BYTES 64u
+#define FM_PICKER_VISIBLE 8u
+#define FM_PICKER_NAME_BYTES 80u
+
+enum fm_picker_flag {
+    FM_PICKER_FLAG_STATION = 1u << 0,
+    FM_PICKER_FLAG_FAVORITE = 1u << 1,
+    FM_PICKER_FLAG_RECENT = 1u << 2,
+    FM_PICKER_FLAG_REMOVE_CONFIRM = 1u << 3
+};
 
 enum fm_service_state {
     FM_SERVICE_OFFLINE = 0,
@@ -40,7 +49,14 @@ enum fm_state_flag {
     FM_FLAG_CUSTOM_ACTIVE= 1u << 3,
     FM_FLAG_IN_VEHICLE   = 1u << 4,
     FM_FLAG_SHUFFLE      = 1u << 5,
-    FM_FLAG_WIDGET       = 1u << 6
+    FM_FLAG_WIDGET       = 1u << 6,
+    FM_FLAG_PICKER_OPEN  = 1u << 7,
+    FM_FLAG_REMOVE_CONFIRM = 1u << 8,
+    FM_FLAG_SPOTIFY_PAIRING = 1u << 9,
+    FM_FLAG_SPOTIFY_DISCONNECTED = 1u << 10,
+    FM_FLAG_SPOTIFY_REAUTHORIZE = 1u << 11,
+    FM_FLAG_SPOTIFY_READY = 1u << 12,
+    FM_FLAG_SPOTIFY_ERROR = 1u << 13
 };
 
 enum fm_command_type {
@@ -53,7 +69,15 @@ enum fm_command_type {
     FM_CMD_VOLUME_DELTA = 6,
     FM_CMD_TOGGLE_SHUFFLE = 7,
     FM_CMD_REFRESH = 8,
-    FM_CMD_CATEGORY_DELTA = 9
+    FM_CMD_CATEGORY_DELTA = 9,
+    FM_CMD_SOURCE_PICKER_OPEN = 10,
+    FM_CMD_PICKER_MOVE = 11,
+    FM_CMD_PICKER_SELECT = 12,
+    FM_CMD_PICKER_BACK = 13,
+    FM_CMD_PICKER_REMOVE = 14,
+    FM_CMD_PICKER_CONFIRM = 15,
+    FM_CMD_PICKER_CANCEL = 16,
+    FM_CMD_SPOTIFY_RETRY = 17
 };
 
 enum fm_command_result {
@@ -78,6 +102,11 @@ struct fm_bridge_state {
     char title[FM_TITLE_BYTES];
     char category[FM_CATEGORY_BYTES];
     char detail[FM_DETAIL_BYTES];
+    uint32_t picker_count;
+    uint32_t picker_start;
+    uint32_t picker_selected;
+    uint32_t picker_flags;
+    char picker_items[FM_PICKER_VISIBLE][FM_PICKER_NAME_BYTES];
 };
 
 struct fm_bridge {

@@ -3,9 +3,65 @@ ifeq ($(SDK),)
 SDK     := /home/sam/PS5_PayloadSDK
 endif
 CC      := $(SDK)/bin/prospero-clang
+CXX     := $(SDK)/bin/prospero-clang
 CFLAGS  := -target x86_64-sie-ps5 -O2 -Wall -Wextra -Wno-unused-parameter
+CXXFLAGS := $(CFLAGS) -std=c++17 -fexceptions -frtti -ffunction-sections -fdata-sections
 
 OUT     := gta6fm.elf
+SPOTIFY_BUILD := build/spotify
+SPOTIFY_DEPS := $(SPOTIFY_BUILD)/.deps.stamp
+MDNSSVC := third_party/cspot/cspot/bell/external/mdnssvc
+SPOTIFY_INCLUDES := \
+	-Ithird_party/cspot/cspot/include \
+	-Ithird_party/cspot/generated \
+	-Ithird_party/cspot/cspot/bell/main/io/include \
+	-Ithird_party/cspot/cspot/bell/main/utilities/include \
+	-Ithird_party/cspot/cspot/bell/main/platform \
+	-Ithird_party/cspot/cspot/bell/external/nanopb \
+	-Ithird_party/cspot/cspot/bell/external/nlohmann_json/include \
+	-Ithird_party/cspot/cspot/bell/external/tremor \
+	-Ithird_party/cspot/cspot/bell/external/civetweb/include \
+	-Ithird_party/spot5-home
+SPOTIFY_OBJECTS := $(SPOTIFY_BUILD)/spotify_provider.o \
+	$(SPOTIFY_BUILD)/spotify_pairing.o \
+	$(SPOTIFY_BUILD)/spot5_home.o \
+	$(SPOTIFY_BUILD)/mdns_helper_blob.o
+
+.PHONY: spotify-deps
+spotify-deps: $(SPOTIFY_DEPS)
+
+$(SPOTIFY_DEPS): build-spotify-deps.sh $(wildcard third_party/cspot/cspot/src/*.cpp) \
+	$(wildcard third_party/cspot/cspot/bell/main/io/*.cpp) \
+	$(wildcard third_party/cspot/cspot/bell/main/utilities/*.cpp) \
+	$(wildcard third_party/cspot/generated/protobuf/*.pb.c) \
+	$(wildcard third_party/cspot/cspot/bell/external/tremor/*.c) \
+	src/player/spotify_core.hpp
+	SDK="$(SDK)" CC="$(CC)" CXX="$(CXX)" bash build-spotify-deps.sh
+	@mkdir -p $(SPOTIFY_BUILD)
+	@touch $@
+
+$(SPOTIFY_BUILD)/libcspot.a $(SPOTIFY_BUILD)/libmbedtls.a: $(SPOTIFY_DEPS)
+	@test -f $@
+
+$(SPOTIFY_BUILD)/spotify_provider.o: src/player/spotify_provider.cpp src/player/spotify_provider.h \
+		src/player/spotify_core.hpp src/player/spotify/spotify_pairing.hpp \
+		third_party/spot5-home/service/home.hpp $(SPOTIFY_DEPS)
+	$(CXX) $(CXXFLAGS) $(SPOTIFY_INCLUDES) -Isrc/player/spotify -c $< -o $@
+
+$(SPOTIFY_BUILD)/spotify_pairing.o: src/player/spotify/spotify_pairing.cpp \
+		src/player/spotify/spotify_pairing.hpp $(SPOTIFY_DEPS)
+	$(CXX) $(CXXFLAGS) $(SPOTIFY_INCLUDES) -Isrc/player/spotify -c $< -o $@
+
+$(SPOTIFY_BUILD)/spot5_home.o: third_party/spot5-home/service/home.cpp \
+		third_party/spot5-home/service/home.hpp $(SPOTIFY_DEPS)
+	$(CXX) $(CXXFLAGS) $(SPOTIFY_INCLUDES) -c $< -o $@
+
+src/svc/mdns_helper.elf: src/player/spotify/mdns_helper.c \
+		$(MDNSSVC)/mdns.c $(MDNSSVC)/mdnsd.c
+	$(CC) $(CFLAGS) -I$(MDNSSVC) -o $@ $^ -lpthread
+
+$(SPOTIFY_BUILD)/mdns_helper_blob.o: src/player/spotify/mdns_helper_blob.S src/svc/mdns_helper.elf
+	$(CC) $(CFLAGS) -c $< -o $@
 
 .PHONY: all clean
 
@@ -26,7 +82,8 @@ src/svc/radio_svc.elf: src/svc/radio_svc.c src/svc/shellui_inject.c src/svc/over
 $(OUT): src/player/radio.c src/player/decoders.c src/player/stream.c src/player/game.c \
         src/player/gpu_overlay.c src/player/cover_art.c \
         src/player/fm_bridge.h ../fm_bridge.h ../m3b2/alloc_shared.h \
-        src/svc/svc_inject.c src/svc/radio_svc.elf
+        src/svc/svc_inject.c src/svc/radio_svc.elf $(SPOTIFY_OBJECTS) \
+		$(SPOTIFY_BUILD)/libcspot.a $(SPOTIFY_BUILD)/libmbedtls.a
 	$(CC) $(CFLAGS) \
 		-Isrc/player -Isrc/svc -Isrc/third_party \
 		-DVR_SVC_ELF='"src/svc/radio_svc.elf"' \
@@ -34,7 +91,12 @@ $(OUT): src/player/radio.c src/player/decoders.c src/player/stream.c src/player/
 		src/player/radio.c src/player/decoders.c src/player/stream.c src/player/game.c \
 		src/player/gpu_overlay.c src/player/cover_art.c \
 		src/svc/svc_inject.c \
-		-lkernel_sys -lpthread -lkernel
+		$(SPOTIFY_OBJECTS) \
+		-Wl,--start-group $(SPOTIFY_BUILD)/libcspot.a $(SPOTIFY_BUILD)/libmbedtls.a \
+			$(SDK)/target/lib/libc++.a $(SDK)/target/lib/libc++abi.a $(SDK)/target/lib/libunwind.a \
+		-Wl,--end-group -lkernel_sys -lpthread -lkernel -lm
+
+$(OUT): | spotify-deps src/svc/mdns_helper.elf
 
 HAIR_SCAN := hair_scan.elf
 # 4. Build hair scanner tool (standalone, for ped structure research)
@@ -57,7 +119,8 @@ print(f'Sent {len(d)} bytes to $(PS5_IP):$(PS5_PORT)'); \
 s.close()"
 
 clean:
-	rm -f $(OUT) $(HAIR_SCAN) src/svc/shellui_overlay.elf src/svc/radio_svc.elf
+	rm -f $(OUT) $(HAIR_SCAN) src/svc/shellui_overlay.elf src/svc/radio_svc.elf src/svc/mdns_helper.elf
+	rm -rf $(SPOTIFY_BUILD)
 
 # Send to PS5 (set PS5_IP, default 10.0.0.196, port 9021)
 PS5_IP  ?= 10.0.0.196

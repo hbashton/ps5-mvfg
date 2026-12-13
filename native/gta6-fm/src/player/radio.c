@@ -30,6 +30,7 @@
 #include "fm_bridge.h"
 #include "cover_art.h"
 #include "radio_icon_png.h"
+#include "spotify_provider.h"
 #include "../svc/svc_inject.h"
 
 #define DIR_      "/data/gta6-fm"
@@ -38,6 +39,8 @@
 #define CHUNK     2048
 #define PKT       512
 #define HIGH      (48000 * 8 / 10)
+#define FM_PICKER_CAP 512
+#define FM_PICKER_VALUE_BYTES 512
 
 int sceKernelSendNotificationRequest(int, void *, size_t, int);
 
@@ -585,6 +588,19 @@ static char g_song_ti[160], g_song_ar[160];
 static int g_thumb_start = -1;
 
 static const char *title_of(const char *p, char *out, size_t n) {
+    if (!strncmp(p, "spotify:album:", 14) || !strncmp(p, "spotify:playlist:", 17)) {
+        spotify_provider_snapshot ss = {};
+        spotify_provider_get_snapshot(&ss);
+        const char *name = NULL;
+        for (uint32_t i = 0; i < ss.favorite_count; i++)
+            if (!strcmp(ss.favorites[i].uri, p)) { name = ss.favorites[i].name; break; }
+        if (!name) for (uint32_t i = 0; i < ss.recent_count; i++)
+            if (!strcmp(ss.recent[i].uri, p)) { name = ss.recent[i].name; break; }
+        snprintf(out, n, "%s", name && name[0] ? name : p);
+        snprintf(g_song_ti, sizeof g_song_ti, "%s", out);
+        g_song_ar[0] = 0;
+        return out;
+    }
     const char *url = strstr(p, "http://");
     if (!url) url = strstr(p, "https://");
     char *eq = strchr(p, '=');
@@ -631,11 +647,15 @@ static const char *title_of(const char *p, char *out, size_t n) {
 }
 
 // ---------------- categories ----------------
-#define MAX_CATS 12
+#define MAX_CATS 32
 struct category { char name[32]; int type; char path[256]; };
 static struct category g_cats[MAX_CATS];
 static int g_ncat;
 static int g_cur_cat;
+static int g_fm_refresh_pending;
+static int g_fm_category_pending;
+static int g_fm_pending_category;
+static char g_fm_picker_pending_spotify[SPOTIFY_URI_BYTES];
 
 static void scan_categories(void) {
     g_ncat = 0;
@@ -654,6 +674,11 @@ static void scan_categories(void) {
         g_cats[g_ncat].type = 1;
         g_ncat++;
     } }
+    if (g_ncat < MAX_CATS) {
+        snprintf(g_cats[g_ncat].name, 32, "Spotify");
+        g_cats[g_ncat].type = 6;
+        g_ncat++;
+    }
     { DIR *md = opendir(DIR_);
       if (md) { struct dirent *me; int found = 0;
         while ((me = readdir(md))) { if (ext_m3u(me->d_name)) { found = 1; break; } }
@@ -715,17 +740,179 @@ static void reload_playlist(int cat) {
                 g_tracks[g_nt++] = strdup(g_favs[i]);
         }
         break;
+    case 6: {
+        spotify_provider_snapshot ss = {};
+        spotify_provider_get_snapshot(&ss);
+        for (uint32_t i = 0; i < ss.favorite_count && g_nt < MAXT; i++)
+            if (ss.favorites[i].uri[0]) g_tracks[g_nt++] = strdup(ss.favorites[i].uri);
+        if (g_fm_picker_pending_spotify[0] && g_nt < MAXT) {
+            int found = 0;
+            for (int i = 0; i < g_nt; i++) if (!strcmp(g_tracks[i], g_fm_picker_pending_spotify)) found = 1;
+            if (!found) g_tracks[g_nt++] = strdup(g_fm_picker_pending_spotify);
+        }
+    } break;
     }
     g_cur_cat = cat;
     if (!g_nt) return;
-    qsort(g_tracks, g_nt, sizeof g_tracks[0], cmp);
-    if (g_shuffle) {
+    if (g_cats[cat].type != 6) qsort(g_tracks, g_nt, sizeof g_tracks[0], cmp);
+    if (g_shuffle && g_cats[cat].type != 6) {
         srand((unsigned)time(NULL));
         for (int i = g_nt - 1; i > 0; i--) { int j = rand() % (i + 1); char *x = g_tracks[i]; g_tracks[i] = g_tracks[j]; g_tracks[j] = x; }
     }
 }
 
 static char g_title[256];
+
+enum fm_picker_kind { FM_PICKER_CATEGORY = 1, FM_PICKER_STATION = 2,
+                      FM_PICKER_FAVORITE = 3, FM_PICKER_RECENT = 4 };
+struct fm_picker_item {
+    int kind;
+    int category;
+    char value[FM_PICKER_VALUE_BYTES];
+    char label[FM_PICKER_NAME_BYTES];
+};
+static struct fm_picker_item g_fm_picker[FM_PICKER_CAP];
+static int g_fm_picker_count, g_fm_picker_selected, g_fm_picker_open;
+static int g_fm_picker_remove_confirm;
+static uint32_t g_fm_picker_lists_revision;
+static char g_fm_picker_pending_station[FM_PICKER_VALUE_BYTES];
+static char g_spotify_loaded_uri[SPOTIFY_URI_BYTES];
+
+static void fm_picker_add(int kind, int category, const char *value, const char *label) {
+    if (g_fm_picker_count >= FM_PICKER_CAP || !label || !label[0]) return;
+    struct fm_picker_item *item = &g_fm_picker[g_fm_picker_count++];
+    memset(item, 0, sizeof *item);
+    item->kind = kind;
+    item->category = category;
+    if (value) snprintf(item->value, sizeof item->value, "%s", value);
+    snprintf(item->label, sizeof item->label, "%s", label);
+}
+
+static void fm_picker_build(void) {
+    g_fm_picker_count = 0;
+    for (int c = 0; c < g_ncat && g_fm_picker_count < FM_PICKER_CAP; c++) {
+        char label[FM_PICKER_NAME_BYTES];
+        snprintf(label, sizeof label, "Playlist · %s", g_cats[c].name);
+        fm_picker_add(FM_PICKER_CATEGORY, c, NULL, label);
+    }
+
+    FILE *stations = fopen(DIR_ "/stations.txt", "r");
+    char line[FM_PICKER_VALUE_BYTES];
+    while (stations && fgets(line, sizeof line, stations) && g_fm_picker_count < FM_PICKER_CAP) {
+        size_t len = strlen(line);
+        while (len && (line[len - 1] == '\n' || line[len - 1] == '\r')) line[--len] = 0;
+        if (!len || line[0] == '#') continue;
+        const char *url = strstr(line, "http://");
+        if (!url) url = strstr(line, "https://");
+        if (!url) continue;
+        char name[FM_PICKER_NAME_BYTES];
+        const char *eq = strchr(line, '=');
+        size_t name_len = (eq && eq < url) ? (size_t)(eq - line) : (size_t)(url - line);
+        if (name_len >= sizeof name) name_len = sizeof name - 1;
+        memcpy(name, line, name_len);
+        name[name_len] = 0;
+        char *genre = strchr(name, '|');
+        if (genre) *genre = 0;
+        if (!name[0]) snprintf(name, sizeof name, "%s", url);
+        char label[FM_PICKER_NAME_BYTES];
+        snprintf(label, sizeof label, "Station · %s", name);
+        fm_picker_add(FM_PICKER_STATION, -1, line, label);
+    }
+    if (stations) fclose(stations);
+
+    spotify_provider_snapshot spotify = {};
+    spotify_provider_get_snapshot(&spotify);
+    for (uint32_t i = 0; i < spotify.favorite_count && g_fm_picker_count < FM_PICKER_CAP; i++) {
+        char label[FM_PICKER_NAME_BYTES];
+        snprintf(label, sizeof label, "Spotify favorite · %s", spotify.favorites[i].name);
+        fm_picker_add(FM_PICKER_FAVORITE, -1, spotify.favorites[i].uri, label);
+    }
+    for (uint32_t i = 0; i < spotify.recent_count && g_fm_picker_count < FM_PICKER_CAP; i++) {
+        int saved = 0;
+        for (uint32_t j = 0; j < spotify.favorite_count; j++)
+            if (!strcmp(spotify.recent[i].uri, spotify.favorites[j].uri)) { saved = 1; break; }
+        if (saved) continue;
+        char label[FM_PICKER_NAME_BYTES];
+        snprintf(label, sizeof label, "Spotify recent · %s", spotify.recent[i].name);
+        fm_picker_add(FM_PICKER_RECENT, -1, spotify.recent[i].uri, label);
+    }
+}
+
+static int fm_picker_find_category(int type) {
+    for (int c = 0; c < g_ncat; c++) if (g_cats[c].type == type) return c;
+    return -1;
+}
+
+static void fm_picker_remove_station(const char *remove_line) {
+    if (!remove_line || !remove_line[0]) return;
+    char temp[256];
+    snprintf(temp, sizeof temp, DIR_ "/stations.txt.new");
+    FILE *in = fopen(DIR_ "/stations.txt", "r");
+    FILE *out = fopen(temp, "w");
+    if (!in || !out) {
+        if (in) fclose(in);
+        if (out) fclose(out);
+        unlink(temp);
+        L("picker: could not open stations.txt for removal");
+        return;
+    }
+    int removed = 0;
+    char line[FM_PICKER_VALUE_BYTES];
+    while (fgets(line, sizeof line, in)) {
+        char compare[FM_PICKER_VALUE_BYTES];
+        snprintf(compare, sizeof compare, "%s", line);
+        size_t len = strlen(compare);
+        while (len && (compare[len - 1] == '\n' || compare[len - 1] == '\r')) compare[--len] = 0;
+        if (!removed && !strcmp(compare, remove_line)) { removed = 1; continue; }
+        fputs(line, out);
+    }
+    const int read_ok = !ferror(in), write_ok = !ferror(out);
+    fclose(in);
+    fclose(out);
+    if (!removed || !read_ok || !write_ok || rename(temp, DIR_ "/stations.txt") != 0) {
+        unlink(temp);
+        L("picker: station removal failed");
+        return;
+    }
+    L("picker: removed station entry from stations.txt");
+    const int radio = fm_picker_find_category(1);
+    if (radio >= 0 && g_cur_cat == radio) {
+        g_fm_pending_category = radio;
+        g_fm_category_pending = 1;
+        g_fm_refresh_pending = 1;
+    }
+    fm_picker_build();
+    if (g_fm_picker_selected >= g_fm_picker_count) g_fm_picker_selected = g_fm_picker_count - 1;
+    if (g_fm_picker_selected < 0) g_fm_picker_selected = 0;
+}
+
+static void fm_picker_select(void) {
+    if (g_fm_picker_selected < 0 || g_fm_picker_selected >= g_fm_picker_count) return;
+    const struct fm_picker_item item = g_fm_picker[g_fm_picker_selected];
+    g_fm_picker_open = 0;
+    g_fm_picker_remove_confirm = 0;
+    if (item.kind == FM_PICKER_CATEGORY) {
+        g_fm_pending_category = item.category;
+        g_fm_category_pending = item.category != g_cur_cat;
+        if (g_fm_category_pending) g_fm_refresh_pending = 0;
+    } else if (item.kind == FM_PICKER_STATION) {
+        const int radio = fm_picker_find_category(1);
+        if (radio < 0) return;
+        snprintf(g_fm_picker_pending_station, sizeof g_fm_picker_pending_station, "%s", item.value);
+        g_fm_pending_category = radio;
+        g_fm_category_pending = radio != g_cur_cat;
+        g_fm_refresh_pending = 1;
+        return;
+    } else if (item.kind == FM_PICKER_FAVORITE || item.kind == FM_PICKER_RECENT) {
+        const int spotify = fm_picker_find_category(6);
+        if (spotify < 0) return;
+        if (item.kind == FM_PICKER_RECENT) spotify_provider_favorite(item.value, 1);
+        snprintf(g_fm_picker_pending_spotify, sizeof g_fm_picker_pending_spotify, "%s", item.value);
+        g_fm_pending_category = spotify;
+        g_fm_category_pending = spotify != g_cur_cat;
+        g_fm_refresh_pending = 1;
+    }
+}
 
 // ---------------- menu (MVFG-style) ----------------
 enum { MI_MODE, MI_CATEGORY, MI_ORDER, MI_THEME, MI_BROWSE, MI_REFRESH, MI_COUNT };
@@ -904,6 +1091,7 @@ static int settings_event(int ev) {
         } break;
         case 2: g_widget = !g_widget; ov_set_widget(g_widget); changed = 1; break;
         case 3:
+            spotify_provider_refresh();
             scan_categories();
             reload_playlist(g_cur_cat);
             L("Refreshed: %d tracks", g_nt);
@@ -931,6 +1119,7 @@ static int settings_event(int ev) {
         } break;
         case 2: g_widget = !g_widget; ov_set_widget(g_widget); changed = 1; break;
         case 3:
+            spotify_provider_refresh();
             scan_categories();
             reload_playlist(g_cur_cat);
             L("Refreshed: %d tracks", g_nt);
@@ -1274,9 +1463,6 @@ static int g_svc_lost;
 static int g_game_ok;
 static int g_native_v2;
 static int g_disable_legacy_ui;
-static int g_fm_refresh_pending;
-static int g_fm_category_pending;
-static int g_fm_pending_category;
 static int g_native_advertised;
 static double g_bridge_poll_t, g_bridge_state_t, g_bridge_retry_t;
 static double g_gpoll, g_vpoll;
@@ -1285,6 +1471,8 @@ static void apply_pause(void) {
     if (eff == g_paused) return;
     g_paused = eff;
     L("apply_pause: %s (user=%d auto=%d)", eff ? "PAUSE" : "RESUME", g_user_pause, g_auto_pause);
+    if (g_cur_cat >= 0 && g_cur_cat < g_ncat && g_cats[g_cur_cat].type == 6)
+        spotify_provider_set_paused(eff);
     pkt(eff ? 6 : 7, NULL, 0);
     if (eff && g_user_pause) {
         char empty[64] = {0};
@@ -1306,6 +1494,7 @@ static void apply_mode(void) {
 }
 static double g_readd_t;
 static int g_reload_pending;
+static int spotify_update_title(spotify_provider_snapshot *snapshot);
 static int poll_game(void) {
     double t = now_s();
     double interval = g_menu_open ? 0.016 : (game_has_bridge() ? 0.05 : 0.25);
@@ -1355,6 +1544,7 @@ static int poll_game(void) {
     if (mev == GMENU_TOGGLE) {
         g_menu_open = !g_menu_open;
         if (g_menu_open) {
+            spotify_provider_menu_open();
             ov_load_themes();
             ov_reload_icons();
             g_menu_sel = 0;
@@ -1439,6 +1629,10 @@ static int poll_game(void) {
         return C_NONE;
     }
 
+    if (g_cur_cat >= 0 && g_cur_cat < g_ncat && g_cats[g_cur_cat].type == 6) {
+        spotify_provider_snapshot spotify = {};
+        spotify_update_title(&spotify);
+    }
     if (g_custom_active)
         game_update_name(g_title);
     { static int wd; if (wd<3) { wd++; L("ov-diag: wid=%d paused=%d auto_p=%d", g_widget, g_paused, g_auto_pause); } }
@@ -1543,7 +1737,7 @@ static uint64_t bridge_clock_ms(void) {
 }
 
 /* Publish only data, never the FM UI pixels. MVFG owns rendering and input in
- * ABI v2; the radio payload remains the audio/game-state backend. */
+ * ABI v3; the radio payload remains the audio/game-state backend. */
 static void fm_bridge_publish(void) {
     if (!g_native_v2)
         return;
@@ -1553,17 +1747,27 @@ static void fm_bridge_publish(void) {
     if (!g_native_advertised) {
         if (game_bridge_write((uint32_t)offsetof(struct fm_bridge, fm_menu_open), &closed, sizeof closed) != 0 ||
             game_bridge_write((uint32_t)offsetof(struct fm_bridge, fm_caps), &caps, sizeof caps) != 0) {
-            L("bridge: cannot publish v2 capabilities");
+            L("bridge: cannot publish v3 capabilities");
             return;
         }
         g_native_advertised = 1;
-        L("bridge: GTA6-FM v2 capabilities published");
+        L("bridge: GTA6-FM v3 capabilities published");
     }
     game_bridge_write((uint32_t)offsetof(struct fm_bridge, fm_heartbeat_ms), &now_ms, sizeof now_ms);
 
     if (now_s() - g_bridge_state_t < 0.1)
         return;
     g_bridge_state_t = now_s();
+
+    spotify_provider_snapshot spotify = {};
+    spotify_provider_get_snapshot(&spotify);
+    if (g_fm_picker_open && spotify.lists_revision != g_fm_picker_lists_revision) {
+        const int old_selected = g_fm_picker_selected;
+        fm_picker_build();
+        g_fm_picker_selected = old_selected < g_fm_picker_count ? old_selected : g_fm_picker_count - 1;
+        if (g_fm_picker_selected < 0) g_fm_picker_selected = 0;
+        g_fm_picker_lists_revision = spotify.lists_revision;
+    }
 
     struct fm_bridge_state state = {};
     state.service_state = FM_SERVICE_READY;
@@ -1574,18 +1778,54 @@ static void fm_bridge_publish(void) {
     if (g_inveh > 0) state.flags |= FM_FLAG_IN_VEHICLE;
     if (g_shuffle) state.flags |= FM_FLAG_SHUFFLE;
     if (g_widget) state.flags |= FM_FLAG_WIDGET;
+    if (g_fm_picker_open) state.flags |= FM_FLAG_PICKER_OPEN;
+    if (g_fm_picker_remove_confirm) state.flags |= FM_FLAG_REMOVE_CONFIRM;
+    if (spotify.status == SPOTIFY_STATUS_PAIRING) state.flags |= FM_FLAG_SPOTIFY_PAIRING;
+    if (spotify.status == SPOTIFY_STATUS_DISCONNECTED)
+        state.flags |= FM_FLAG_SPOTIFY_DISCONNECTED;
+    if (spotify.status == SPOTIFY_STATUS_REAUTHORIZE) state.flags |= FM_FLAG_SPOTIFY_REAUTHORIZE;
+    if (spotify.status == SPOTIFY_STATUS_READY) state.flags |= FM_FLAG_SPOTIFY_READY;
+    if (spotify.status == SPOTIFY_STATUS_ERROR) state.flags |= FM_FLAG_SPOTIFY_ERROR;
     state.volume = g_volume;
     state.track_index = g_nt > 0 ? g_cur + 1 : 0;
     state.track_count = g_nt;
-    snprintf(state.title, sizeof state.title, "%s", g_title[0] ? g_title : "No track title yet");
+    if (g_cur_cat >= 0 && g_cur_cat < g_ncat && g_cats[g_cur_cat].type == 6 && spotify.track[0]) {
+        if (spotify.artist[0]) snprintf(state.title, sizeof state.title, "%s - %s", spotify.track, spotify.artist);
+        else snprintf(state.title, sizeof state.title, "%s", spotify.track);
+    } else {
+        snprintf(state.title, sizeof state.title, "%s", g_title[0] ? g_title : "No track title yet");
+    }
     if (g_cur_cat >= 0 && g_cur_cat < g_ncat)
         snprintf(state.category, sizeof state.category, "%s", g_cats[g_cur_cat].name);
-    if (g_user_pause)
+    if (g_fm_picker_open && g_fm_picker_remove_confirm) {
+        snprintf(state.detail, sizeof state.detail, "Remove station? Cross confirms · Circle cancels");
+    } else if (g_cur_cat >= 0 && g_cur_cat < g_ncat && g_cats[g_cur_cat].type == 6 && spotify.detail[0]) {
+        snprintf(state.detail, sizeof state.detail, "%s", spotify.detail);
+    } else if (g_user_pause)
         snprintf(state.detail, sizeof state.detail, "Paused by user");
     else if (g_auto_pause)
         snprintf(state.detail, sizeof state.detail, "Waiting for Custom radio in a vehicle");
     else
         snprintf(state.detail, sizeof state.detail, "Playing");
+
+    if (g_fm_picker_open) {
+        state.picker_count = (uint32_t)g_fm_picker_count;
+        state.picker_selected = (uint32_t)g_fm_picker_selected;
+        state.picker_start = g_fm_picker_selected >= (int)FM_PICKER_VISIBLE
+            ? (uint32_t)(g_fm_picker_selected - (int)FM_PICKER_VISIBLE + 1) : 0;
+        if (g_fm_picker_remove_confirm) state.picker_flags = FM_PICKER_FLAG_REMOVE_CONFIRM;
+        else if (g_fm_picker_selected >= 0 && g_fm_picker_selected < g_fm_picker_count) {
+            const int kind = g_fm_picker[g_fm_picker_selected].kind;
+            if (kind == FM_PICKER_STATION) state.picker_flags = FM_PICKER_FLAG_STATION;
+            else if (kind == FM_PICKER_FAVORITE) state.picker_flags = FM_PICKER_FLAG_FAVORITE;
+            else if (kind == FM_PICKER_RECENT) state.picker_flags = FM_PICKER_FLAG_RECENT;
+        }
+        for (uint32_t i = 0; i < FM_PICKER_VISIBLE; i++) {
+            const uint32_t at = state.picker_start + i;
+            if (at < state.picker_count)
+                snprintf(state.picker_items[i], sizeof state.picker_items[i], "%s", g_fm_picker[at].label);
+        }
+    }
 
     uint32_t seq = 0;
     game_bridge_read((uint32_t)offsetof(struct fm_bridge, state_seq), &seq, sizeof seq);
@@ -1635,6 +1875,7 @@ static int fm_bridge_pump(void) {
         if (cmd.seq != read_seq + 1u) result = FM_ACK_REJECTED;
         if (result == FM_ACK_OK) switch (cmd.type) {
         case FM_CMD_MENU_OPEN:
+            spotify_provider_menu_open();
             break;
         case FM_CMD_MENU_CLOSE:
             save_settings();
@@ -1644,11 +1885,15 @@ static int fm_bridge_pump(void) {
             apply_pause();
             break;
         case FM_CMD_PREVIOUS:
-            if (g_nt > 0) playback_cmd = C_PREV;
+            if (g_nt > 0 && g_cur_cat >= 0 && g_cur_cat < g_ncat && g_cats[g_cur_cat].type == 6)
+                spotify_provider_previous();
+            else if (g_nt > 0) playback_cmd = C_PREV;
             else result = FM_ACK_REJECTED;
             break;
         case FM_CMD_NEXT:
-            if (g_nt > 0) playback_cmd = C_NEXT;
+            if (g_nt > 0 && g_cur_cat >= 0 && g_cur_cat < g_ncat && g_cats[g_cur_cat].type == 6)
+                spotify_provider_next();
+            else if (g_nt > 0) playback_cmd = C_NEXT;
             else result = FM_ACK_REJECTED;
             break;
         case FM_CMD_VOLUME_DELTA: {
@@ -1666,11 +1911,17 @@ static int fm_bridge_pump(void) {
         case FM_CMD_TOGGLE_SHUFFLE:
             g_shuffle = !g_shuffle;
             save_settings();
-            g_fm_refresh_pending = 1;
-            playback_cmd = C_RELOAD;
+            if (g_cur_cat >= 0 && g_cur_cat < g_ncat && g_cats[g_cur_cat].type == 6)
+                spotify_provider_set_shuffle(g_shuffle);
+            else {
+                g_fm_refresh_pending = 1;
+                playback_cmd = C_RELOAD;
+            }
             break;
         case FM_CMD_REFRESH:
             g_fm_refresh_pending = 1;
+            spotify_provider_refresh();
+            if (g_fm_picker_open) g_fm_picker_lists_revision = 0;
             playback_cmd = C_RELOAD;
             break;
         case FM_CMD_CATEGORY_DELTA:
@@ -1683,6 +1934,60 @@ static int fm_bridge_pump(void) {
                     playback_cmd = C_RELOAD;
                 }
             }
+            break;
+        case FM_CMD_SOURCE_PICKER_OPEN: {
+            spotify_provider_snapshot spotify = {};
+            spotify_provider_get_snapshot(&spotify);
+            fm_picker_build();
+            g_fm_picker_selected = 0;
+            g_fm_picker_remove_confirm = 0;
+            g_fm_picker_lists_revision = spotify.lists_revision;
+            g_fm_picker_open = 1;
+        } break;
+        case FM_CMD_PICKER_MOVE:
+            if (!g_fm_picker_open || (cmd.arg != -1 && cmd.arg != 1)) result = FM_ACK_REJECTED;
+            else if (cmd.arg < 0 && g_fm_picker_selected > 0) g_fm_picker_selected--;
+            else if (cmd.arg > 0 && g_fm_picker_selected + 1 < g_fm_picker_count) g_fm_picker_selected++;
+            break;
+        case FM_CMD_PICKER_SELECT:
+            if (!g_fm_picker_open || g_fm_picker_remove_confirm) result = FM_ACK_REJECTED;
+            else {
+                fm_picker_select();
+                if (g_fm_refresh_pending || g_fm_category_pending) playback_cmd = C_RELOAD;
+            }
+            break;
+        case FM_CMD_PICKER_BACK:
+            if (!g_fm_picker_open || g_fm_picker_remove_confirm) result = FM_ACK_REJECTED;
+            else g_fm_picker_open = 0;
+            break;
+        case FM_CMD_PICKER_REMOVE:
+            if (!g_fm_picker_open || g_fm_picker_remove_confirm ||
+                g_fm_picker_selected < 0 || g_fm_picker_selected >= g_fm_picker_count) result = FM_ACK_REJECTED;
+            else if (g_fm_picker[g_fm_picker_selected].kind == FM_PICKER_STATION)
+                g_fm_picker_remove_confirm = 1;
+            else if (g_fm_picker[g_fm_picker_selected].kind == FM_PICKER_FAVORITE) {
+                spotify_provider_favorite(g_fm_picker[g_fm_picker_selected].value, 0);
+                g_fm_picker_lists_revision = 0;
+            } else result = FM_ACK_REJECTED;
+            break;
+        case FM_CMD_PICKER_CONFIRM:
+            if (!g_fm_picker_open || !g_fm_picker_remove_confirm ||
+                g_fm_picker_selected < 0 || g_fm_picker_selected >= g_fm_picker_count ||
+                g_fm_picker[g_fm_picker_selected].kind != FM_PICKER_STATION) result = FM_ACK_REJECTED;
+            else {
+                char remove_line[FM_PICKER_VALUE_BYTES];
+                snprintf(remove_line, sizeof remove_line, "%s", g_fm_picker[g_fm_picker_selected].value);
+                g_fm_picker_remove_confirm = 0;
+                fm_picker_remove_station(remove_line);
+                if (g_fm_refresh_pending || g_fm_category_pending) playback_cmd = C_RELOAD;
+            }
+            break;
+        case FM_CMD_PICKER_CANCEL:
+            if (!g_fm_picker_open || !g_fm_picker_remove_confirm) result = FM_ACK_REJECTED;
+            else g_fm_picker_remove_confirm = 0;
+            break;
+        case FM_CMD_SPOTIFY_RETRY:
+            spotify_provider_retry_pairing();
             break;
         default:
             result = FM_ACK_REJECTED;
@@ -1703,15 +2008,41 @@ static int fm_bridge_pump(void) {
 static void fm_apply_reload_request(void) {
     if (!g_fm_refresh_pending && !g_fm_category_pending)
         return;
+    char old_category[32] = "";
+    int old_type = -1;
+    if (g_cur_cat >= 0 && g_cur_cat < g_ncat) {
+        snprintf(old_category, sizeof old_category, "%s", g_cats[g_cur_cat].name);
+        old_type = g_cats[g_cur_cat].type;
+    }
     if (g_fm_refresh_pending) {
         g_fm_refresh_pending = 0;
         scan_categories();
     }
-    int cat = g_fm_category_pending ? g_fm_pending_category : g_cur_cat;
+    int cat = g_fm_category_pending ? g_fm_pending_category : -1;
+    if (cat < 0 && old_category[0])
+        for (int c = 0; c < g_ncat; c++) if (!strcmp(g_cats[c].name, old_category)) { cat = c; break; }
+    if (cat < 0) cat = g_cur_cat;
     g_fm_category_pending = 0;
     if (cat < 0 || cat >= g_ncat) cat = 0;
+    const int target_type = g_cats[cat].type;
+    const int source_changed = (old_category[0] && strcmp(old_category, g_cats[cat].name) != 0) ||
+                               g_fm_picker_pending_station[0] || g_fm_picker_pending_spotify[0];
+    if (source_changed) {
+        if (old_type == 6) spotify_provider_set_active(0);
+        pkt(8, NULL, 0); /* discard queued samples before the next producer starts */
+        if (old_type == 6 || target_type != 6) g_spotify_loaded_uri[0] = 0;
+    }
     reload_playlist(cat);
     g_cur = 0;
+    if (g_fm_picker_pending_station[0]) {
+        for (int i = 0; i < g_nt; i++) if (!strcmp(g_tracks[i], g_fm_picker_pending_station)) { g_cur = i; break; }
+        g_fm_picker_pending_station[0] = 0;
+    }
+    if (g_fm_picker_pending_spotify[0]) {
+        for (int i = 0; i < g_nt; i++) if (!strcmp(g_tracks[i], g_fm_picker_pending_spotify)) { g_cur = i; break; }
+        g_fm_picker_pending_spotify[0] = 0;
+        g_spotify_loaded_uri[0] = 0;
+    }
     L("bridge: playlist loaded %s (%d tracks)", g_cats[g_cur_cat].name, g_nt);
 }
 
@@ -2042,6 +2373,132 @@ done:
     return cmd;
 }
 
+static uint32_t g_spotify_audio_revision;
+static int spotify_update_title(spotify_provider_snapshot *snapshot) {
+    if (!snapshot) return 0;
+    spotify_provider_get_snapshot(snapshot);
+    char title[sizeof g_title];
+    if (snapshot->track[0] && snapshot->artist[0])
+        snprintf(title, sizeof title, "%s - %s", snapshot->track, snapshot->artist);
+    else if (snapshot->track[0])
+        snprintf(title, sizeof title, "%s", snapshot->track);
+    else
+        snprintf(title, sizeof title, "%s", g_song_ti[0] ? g_song_ti : "Spotify");
+    if (!strcmp(title, g_title)) return 0;
+    snprintf(g_title, sizeof g_title, "%s", title);
+    if (!g_paused) write_nowplaying(g_title);
+    if (g_custom_active) game_update_name(g_title);
+    return 1;
+}
+
+static int spotify_command(int command) {
+    if (command == C_NEXT) spotify_provider_next();
+    else if (command == C_PREV) spotify_provider_previous();
+    return command == C_STOP || command == C_RELOAD;
+}
+
+/* Spotify's daemon is the only decoder/network producer. This existing radio
+ * worker consumes its bounded 44.1 kHz S16 ring, uses the existing resampler,
+ * and remains the only writer to radio_svc's 48 kHz sink. */
+static int play_spotify(const char *uri) {
+    if (strcmp(g_spotify_loaded_uri, uri) != 0) {
+        if (spotify_provider_select_context(uri, g_shuffle) != 0) {
+            L("spotify: provider command queue is full; retrying selection");
+            return C_RELOAD;
+        }
+        snprintf(g_spotify_loaded_uri, sizeof g_spotify_loaded_uri, "%s", uri);
+        g_spotify_audio_revision = 0;
+        pkt(8, NULL, 0);
+    }
+
+    rs_t rs;
+    if (rs_open(&rs, 44100, CHUNK)) {
+        L("spotify: cannot initialize existing resampler");
+        return C_RELOAD;
+    }
+    static int16_t in[CHUNK * 2];
+    static int16_t out[PKT * 2];
+    static float outf[PKT * 2];
+    int queued = 0;
+    int command = C_NONE;
+    int last_paused = g_paused;
+
+    while (1) {
+        command = poll_cmd();
+        if (!command) command = poll_game();
+        if (spotify_command(command)) goto done;
+        if (command == C_NEXT || command == C_PREV) command = C_NONE;
+
+        spotify_provider_snapshot snapshot = {};
+        spotify_update_title(&snapshot);
+        if (g_spotify_audio_revision && snapshot.audio_revision != g_spotify_audio_revision) {
+            rs_close(&rs);
+            if (rs_open(&rs, 44100, CHUNK)) { rs_close(&rs); return C_RELOAD; }
+            queued = 0;
+            pkt(8, NULL, 0);
+        }
+        g_spotify_audio_revision = snapshot.audio_revision;
+
+        if (last_paused != g_paused) {
+            rs_close(&rs);
+            if (rs_open(&rs, 44100, CHUNK)) { rs_close(&rs); return C_RELOAD; }
+            queued = 0;
+            last_paused = g_paused;
+        }
+        if (g_paused) {
+            usleep(10000);
+            continue;
+        }
+
+        const size_t frames = spotify_provider_read_pcm(in, CHUNK);
+        if (!frames) {
+            usleep(5000);
+            continue;
+        }
+        rs_push(&rs, in, (long)frames, 2);
+        for (int n; (n = rs_pull(&rs, outf + 2 * queued, PKT - queued)) > 0;) {
+            queued += n;
+            if (queued != PKT) continue;
+            if ((command = wait_room())) {
+                if (command == C_NEXT || command == C_PREV) {
+                    spotify_command(command);
+                    command = C_NONE;
+                    rs_close(&rs);
+                    if (rs_open(&rs, 44100, CHUNK)) { rs_close(&rs); return C_RELOAD; }
+                    queued = 0;
+                    break;
+                }
+                goto done;
+            }
+            spotify_provider_snapshot after_wait = {};
+            spotify_provider_get_snapshot(&after_wait);
+            if (g_paused != last_paused || after_wait.audio_revision != g_spotify_audio_revision) {
+                rs_close(&rs);
+                if (rs_open(&rs, 44100, CHUNK)) { rs_close(&rs); return C_RELOAD; }
+                queued = 0;
+                last_paused = g_paused;
+                g_spotify_audio_revision = after_wait.audio_revision;
+                pkt(8, NULL, 0);
+                break;
+            }
+            for (int j = 0; j < PKT * 2; j++) {
+                const float value = outf[j];
+                out[j] = (int16_t)(value > 32767.0f ? 32767 : value < -32768.0f ? -32768 : value);
+            }
+            pkt(2, out, PKT * 4);
+            queued = 0;
+        }
+    }
+
+done:
+    rs_close(&rs);
+    return command;
+}
+
+static void spotify_log_message(const char *message) {
+    L("spotify: %s", message ? message : "");
+}
+
 int main(void) {
     mkdir(DIR_, 0777);
     mkdir(DIR_ "/icons", 0777);
@@ -2120,6 +2577,8 @@ int main(void) {
     if (bind(g_ctl, (struct sockaddr *)&ca, sizeof ca)) { L("control port 9112 busy: cmd.txt only"); close(g_ctl); g_ctl = -1; }
 
     load_settings();
+    if (spotify_provider_start(DIR_, spotify_log_message) != 0)
+        L("spotify: provider worker could not start; local playback remains available");
     load_buttons();
     ov_set_widget(g_widget);
     cover_init();
@@ -2128,8 +2587,8 @@ int main(void) {
     for (int c = 0; c < g_ncat; c++)
         L("  [%d] %s (type %d)", c, g_cats[c].name, g_cats[c].type);
     int resume_track = load_resume();
-    if (!resume_track) reload_playlist(0);
-    if (!g_nt) { L("no music or stations found in " DIR_); return 1; }
+    if (!resume_track) reload_playlist(g_cur_cat >= 0 && g_cur_cat < g_ncat ? g_cur_cat : 0);
+    if (!g_nt) L("no local tracks or stations currently available; Spotify can be selected from the FM source picker");
     { int ns = 0; for (int j = 0; j < g_nt; j++) if (vr_is_stream(url_of(g_tracks[j]))) ns++;
       L("%d tracks (%d local, %d stations), shuffle %d, volume %d",
         g_nt, g_nt - ns, ns, g_shuffle, g_volume);
@@ -2141,7 +2600,11 @@ int main(void) {
     }
     load_loudness();
 
-    if (vr_inject_service(Ls) < 0) { L("speaker service could not start"); return 1; }
+    if (vr_inject_service(Ls) < 0) {
+        L("speaker service could not start");
+        spotify_provider_shutdown();
+        return 1;
+    }
 
     // game integration: wait for GTA VI, inject Custom station, install caves
     L("waiting for GTA VI...");
@@ -2158,6 +2621,7 @@ int main(void) {
                     if (!strncmp(cb, "stop", 4)) {
                         L("stop during game wait");
                         unlink(DIR_ "/radio.lock");
+                        spotify_provider_shutdown();
                         return 0;
                     }
                 }
@@ -2170,9 +2634,9 @@ int main(void) {
         notify("Waiting for MVFG bridge...");
         g_native_v2 = game_wait_bridge() > 0;
         if (g_native_v2)
-            L("game: MVFG/GTA6-FM v2 handshake complete; FM menu and controls are owned by MVFG");
+            L("game: MVFG/GTA6-FM v3 handshake complete; FM menu and controls are owned by MVFG");
         else
-            L("game: v2 bridge unavailable; FM legacy menu disabled to avoid an unsafe overlay path");
+            L("game: v3 bridge unavailable; FM legacy menu disabled to avoid an unsafe overlay path");
     }
 
     L("game: waiting for radio wheel...");
@@ -2209,6 +2673,10 @@ int main(void) {
     L("BEGIN sent with game pid %d", (int)game_get_pid());
     apply_mode();
 
+    if (g_cur_cat >= 0 && g_cur_cat < g_ncat && g_cats[g_cur_cat].type == 6) {
+        spotify_provider_set_paused(g_paused);
+        if (g_nt == 0) reload_playlist(g_cur_cat);
+    }
     int i = resume_track > 0 ? resume_track - 1 : 0;
     for (;;) {
         if (g_nt <= 0) {
@@ -2216,6 +2684,7 @@ int main(void) {
             g_auto_pause = 1;
             apply_pause();
             int idle_cmd = poll_cmd();
+            if (!idle_cmd) idle_cmd = poll_game();
             if (idle_cmd == C_STOP) break;
             if (idle_cmd == C_RELOAD) {
                 fm_apply_reload_request();
@@ -2242,7 +2711,8 @@ int main(void) {
         save_resume();
         const char *turl = url_of(g_tracks[i]);
         title_of(g_tracks[i], g_title, sizeof g_title);
-        int c = vr_is_stream(turl) ? play_stream(turl) : play(turl);
+        int c = g_cats[g_cur_cat].type == 6 ? play_spotify(g_tracks[i])
+            : vr_is_stream(turl) ? play_stream(turl) : play(turl);
         if (c == C_STOP) break;
         if (c == C_RELOAD) {
             fm_apply_reload_request();
@@ -2258,5 +2728,6 @@ int main(void) {
     if (g_game_ok) game_cleanup_caves();
     unlink(DIR_ "/radio.lock");
     drain_service_log();
+    spotify_provider_shutdown();
     return 0;
 }

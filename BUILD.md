@@ -95,10 +95,38 @@ commands through the versioned bridge in `native/fm_bridge.h`.
 `native/auto/ps5-fg-auto-tester.elf` (an auto-launcher embedding that exact MVFG build). To build just the FM
 companion, use `make -C native/gta6-fm SDK="$(pwd)/toolchain/ps5-payload-sdk"` after `toolchain/setup.sh`. The
 auto-launcher loads MVFG on game launches; load the GTA6-FM companion separately. The native FM screen becomes
-available after both sides complete the v2 capability/heartbeat
+available after both sides complete the v3 capability/heartbeat
 handshake. Load MVFG before the companion; if the handshake is late, the FM backend retries while keeping its legacy
 overlay disabled. **R1 + Down** opens or closes the native screen; use Up/Down to select, Left/Right to change playlist or volume, Cross to
 pause or activate the selected row, and Circle to close.
+
+### Spotify Connect provider
+
+Spotify is a provider in the same GTA6-FM player and audio path. It uses Spot5's native Connect pairing flow: start
+the companion with the PS5 ELF loader listening on port 9021, then pair “GTA6-FM” from the Spotify app on a phone
+on the same network. The pairing helper is a small PS5 payload loaded by the companion; there is no PC helper,
+browser host, or retail Spotify PS5 app requirement. Spotify Premium is required. The player requests only OGG
+Vorbis 320 kbps and does not fall back to 96 kbps; contexts with no available 320 kbps tracks stop with a clear
+Premium requirement message.
+
+Open the MVFG FM page and use the Playlist row to open the source picker. It lists station entries from
+`stations.txt`, saved Spotify favorites, then recent Spotify album/playlist contexts. If Spotify's recent shelf has
+only tracks, GTA6-FM fetches their album metadata and keeps each album's first occurrence in the shelf order; that
+first occurrence is treated as the album's newest timestamp. The recent list is bounded to 16 contexts and refreshes
+only on menu open or Refresh. Triangle removes a station after confirmation or removes a Spotify favorite locally;
+it never deletes Spotify content.
+
+The Connect login blob is stored separately at `/data/gta6-fm/spotify/credentials.json` with mode 0600 in a 0700
+directory; favorites are stored at `/data/gta6-fm/spotify/favorites.txt`. Rejected credentials clear the saved login
+and return the menu to pairing. These file permissions protect the files within the PS5 account sandbox; the PS5
+homebrew path used here does not provide an app-accessible hardware credential vault.
+
+Connect networking, token refresh, queue resolution, and Vorbis decoding run on the Spotify provider worker. Decoded
+stereo signed 16-bit PCM crosses a bounded eight-block ring and the existing radio worker remains the sole audio
+sink producer. The provider requests 44.1 kHz output and uses GTA6-FM's existing resampler once to match the sink's
+48 kHz stereo format. Audio goes through the existing PS5/SceShellUI sink; CSpot's Tremor Vorbis decoder runs on
+the CPU, so this does not provide hardware-accelerated Vorbis decoding. There are no effects, crossfades, loudness
+normalization, or mixing in the Spotify path.
 
 Automatic pause follows the game state: playback is allowed only while the player is in a vehicle, the game radio is
 on, and GTA6-FM's Custom station is selected. Turning the game radio off, choosing another station, leaving the

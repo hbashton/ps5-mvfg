@@ -1,0 +1,979 @@
+/*
+ * GTA6-FM Spotify provider. Connect/authentication and network work run on
+ * this worker; the TrackPlayer callback only copies decoded S16 into a bounded
+ * ring. GTA6-FM's existing radio thread remains the only sink producer.
+ */
+// SPDX-License-Identifier: GPL-3.0-or-later
+#include "spotify_provider.h"
+
+#include "spotify_core.hpp"
+#include "spotify_pairing.hpp"
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cerrno>
+#include <cstdio>
+#include <cstring>
+#include <fcntl.h>
+#include <memory>
+#include <map>
+#include <mutex>
+#include <string>
+#include <stdexcept>
+#include <thread>
+#include <unistd.h>
+#include <vector>
+#include <sys/stat.h>
+
+#include "AccessKeyFetcher.h"
+#include "CDNAudioFile.h"
+#include "CSpotContext.h"
+#include "HTTPClient.h"
+#include "LoginBlob.h"
+#include "SpircHandler.h"
+#include "TrackPlayer.h"
+#include "TrackQueue.h"
+#include "nlohmann/json.hpp"
+#include "service/home.hpp"
+
+namespace gta6fm::spotify {
+namespace {
+
+using Clock = std::chrono::steady_clock;
+using Json = nlohmann::json;
+
+constexpr std::size_t kCommandCap = 32;
+constexpr std::size_t kMaxTracks = 2048;
+constexpr std::size_t kQueueWindow = 100;
+constexpr std::size_t kAppendThreshold = 24;
+constexpr const char *kClientId = "65b708073fc0480ea92a077233ca87bd";
+constexpr const char *kSpclient = "https://spclient.wg.spotify.com/";
+
+enum class CommandType : std::uint32_t {
+    menu_open, refresh, retry_pairing, load_context, favorite, active,
+    pause, next, previous, shuffle
+};
+
+struct Command {
+    CommandType type{};
+    std::int32_t arg = 0;
+    char uri[SPOTIFY_URI_BYTES]{};
+};
+
+class CommandRing {
+public:
+    bool push(const Command &command) noexcept {
+        const std::uint32_t head = write_.load(std::memory_order_relaxed);
+        const std::uint32_t tail = read_.load(std::memory_order_acquire);
+        if (static_cast<std::uint32_t>(head - tail) >= kCommandCap)
+            return false;
+        commands_[head % kCommandCap] = command;
+        write_.store(head + 1u, std::memory_order_release);
+        return true;
+    }
+    bool pop(Command &command) noexcept {
+        const std::uint32_t tail = read_.load(std::memory_order_relaxed);
+        const std::uint32_t head = write_.load(std::memory_order_acquire);
+        if (tail == head)
+            return false;
+        command = commands_[tail % kCommandCap];
+        read_.store(tail + 1u, std::memory_order_release);
+        return true;
+    }
+private:
+    std::array<Command, kCommandCap> commands_{};
+    alignas(64) std::atomic<std::uint32_t> write_{0};
+    alignas(64) std::atomic<std::uint32_t> read_{0};
+};
+
+struct Reply {
+    int status = 0;
+    std::string body;
+};
+
+std::uint64_t now_ms() {
+    return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count());
+}
+
+void copy_text(char *dst, std::size_t cap, const std::string &src) {
+    if (!dst || !cap) return;
+    const std::size_t n = std::min(cap - 1, src.size());
+    std::memcpy(dst, src.data(), n);
+    dst[n] = 0;
+}
+
+std::string lower(std::string value) {
+    for (char &c : value)
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c + ('a' - 'A'));
+    return value;
+}
+
+bool valid_context_uri(const std::string &uri) {
+    const std::size_t prefix = uri.rfind("spotify:album:", 0) == 0 ? 14 :
+                               uri.rfind("spotify:playlist:", 0) == 0 ? 17 : 0;
+    if (!prefix || uri.size() <= prefix || uri.size() >= SPOTIFY_URI_BYTES) return false;
+    for (std::size_t i = prefix; i < uri.size(); ++i) {
+        const char c = uri[i];
+        if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+              (c >= '0' && c <= '9') || c == ':' || c == '_' || c == '-'))
+            return false;
+    }
+    return true;
+}
+
+bool valid_track_uri(const std::string &uri) {
+    const std::size_t prefix = uri.rfind("spotify:track:", 0) == 0 ? 14 :
+                               uri.rfind("spotify:episode:", 0) == 0 ? 16 : 0;
+    if (!prefix || uri.size() <= prefix || uri.size() >= SPOTIFY_URI_BYTES) return false;
+    for (std::size_t i = prefix; i < uri.size(); ++i) {
+        const char c = uri[i];
+        if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+              (c >= '0' && c <= '9') || c == ':' || c == '_' || c == '-'))
+            return false;
+    }
+    return true;
+}
+
+std::string leaf_name(const std::string &uri) {
+    const std::size_t at = uri.rfind(':');
+    return at == std::string::npos ? uri : uri.substr(at + 1);
+}
+
+class Provider {
+public:
+    void external_log(const char *message) { log(message); }
+
+    int start(const char *dir, spotify_provider_log_fn logger) {
+        if (running_.load(std::memory_order_acquire)) return 0;
+        if (worker_.joinable()) worker_.join();
+        data_dir_ = dir && dir[0] ? dir : "/data/gta6-fm";
+        logger_ = logger;
+        running_.store(true, std::memory_order_release);
+        try {
+            worker_ = std::thread(&Provider::run, this);
+        } catch (...) {
+            running_.store(false, std::memory_order_release);
+            return -1;
+        }
+        return 0;
+    }
+
+    void shutdown() {
+        running_.store(false, std::memory_order_release);
+        if (worker_.joinable()) worker_.join();
+        ring_.set_active(false);
+        reset_session();
+        pairing_.reset();
+    }
+
+    bool enqueue(CommandType type, int arg = 0, const char *uri = nullptr) {
+        Command command{};
+        command.type = type;
+        command.arg = arg;
+        if (uri) {
+            const std::size_t n = std::strlen(uri);
+            if (!n || n >= sizeof(command.uri)) return false;
+            std::memcpy(command.uri, uri, n);
+        }
+        return commands_.push(command);
+    }
+
+    void set_active(bool active) {
+        const bool was_active = ring_.active();
+        ring_.set_active(active);
+        if (was_active == active) return;
+        enqueue(CommandType::active, active ? 1 : 0);
+    }
+    void set_paused(bool paused) {
+        const bool was_paused = desired_paused_.exchange(paused, std::memory_order_acq_rel);
+        if (was_paused == paused) return;
+        if (paused) {
+            ring_.flush();
+            invalidate_audio();
+        }
+        enqueue(CommandType::pause, paused ? 1 : 0);
+    }
+    bool select(const char *uri, bool shuffle) {
+        ring_.flush();
+        ring_.set_active(true);
+        invalidate_audio();
+        desired_shuffle_.store(shuffle, std::memory_order_release);
+        return enqueue(CommandType::load_context, shuffle ? 1 : 0, uri);
+    }
+    void next() { ring_.flush(); invalidate_audio(); enqueue(CommandType::next); }
+    void previous() { ring_.flush(); invalidate_audio(); enqueue(CommandType::previous); }
+    void set_shuffle(bool shuffle) {
+        desired_shuffle_.store(shuffle, std::memory_order_release);
+        ring_.flush();
+        invalidate_audio();
+        enqueue(CommandType::shuffle, shuffle ? 1 : 0);
+    }
+    void favorite(const char *uri, bool favorite) { enqueue(CommandType::favorite, favorite ? 1 : 0, uri); }
+    std::size_t read_pcm(std::int16_t *out, std::size_t max_frames) { return ring_.pop(out, max_frames); }
+    void get_snapshot(spotify_provider_snapshot *out) {
+        if (!out) return;
+        std::lock_guard<std::mutex> guard(state_lock_);
+        *out = state_;
+    }
+
+private:
+    struct RecentItem {
+        std::string uri;
+        std::string name;
+        std::uint32_t kind = 0;
+    };
+
+    void log(const char *message) {
+        if (logger_) logger_(message);
+    }
+
+    void set_status(std::uint32_t status, const std::string &detail) {
+        std::lock_guard<std::mutex> guard(state_lock_);
+        state_.status = status;
+        copy_text(state_.detail, sizeof(state_.detail), detail);
+    }
+
+    void set_connection_failure(const std::string &detail) {
+        const LinkState next = connection_failure_state(
+            credentials_available_.load(std::memory_order_acquire), false);
+        set_status(next == LinkState::Pairing ? SPOTIFY_STATUS_PAIRING
+                                               : SPOTIFY_STATUS_DISCONNECTED,
+                   detail);
+    }
+
+    void set_track(const std::string &track, const std::string &artist) {
+        std::lock_guard<std::mutex> guard(state_lock_);
+        copy_text(state_.track, sizeof(state_.track), track);
+        copy_text(state_.artist, sizeof(state_.artist), artist);
+        ++state_.audio_revision;
+        if (state_.audio_revision == 0) ++state_.audio_revision;
+    }
+
+    void invalidate_audio() {
+        std::lock_guard<std::mutex> guard(state_lock_);
+        ++state_.audio_revision;
+        if (state_.audio_revision == 0) ++state_.audio_revision;
+    }
+
+    void set_playing(bool playing, bool paused) {
+        std::lock_guard<std::mutex> guard(state_lock_);
+        state_.playing = playing ? 1u : 0u;
+        state_.paused = paused ? 1u : 0u;
+    }
+
+    void publish_lists() {
+        std::lock_guard<std::mutex> guard(state_lock_);
+        ++state_.lists_revision;
+        if (state_.lists_revision == 0) ++state_.lists_revision;
+        state_.recent_count = static_cast<std::uint32_t>(
+            std::min<std::size_t>(recent_.size(), SPOTIFY_CONTEXT_CAP));
+        state_.favorite_count = static_cast<std::uint32_t>(
+            std::min<std::size_t>(favorites_.size(), SPOTIFY_CONTEXT_CAP));
+        std::memset(state_.recent, 0, sizeof(state_.recent));
+        std::memset(state_.favorites, 0, sizeof(state_.favorites));
+        for (std::size_t i = 0; i < state_.recent_count; ++i) {
+            copy_text(state_.recent[i].uri, sizeof(state_.recent[i].uri), recent_[i].uri);
+            copy_text(state_.recent[i].name, sizeof(state_.recent[i].name), recent_[i].name);
+            state_.recent[i].kind = recent_[i].kind;
+        }
+        for (std::size_t i = 0; i < state_.favorite_count; ++i) {
+            copy_text(state_.favorites[i].uri, sizeof(state_.favorites[i].uri), favorites_[i].uri);
+            copy_text(state_.favorites[i].name, sizeof(state_.favorites[i].name), favorites_[i].name);
+            state_.favorites[i].kind = favorites_[i].kind;
+        }
+    }
+
+    std::string credential_path() const { return data_dir_ + "/spotify/credentials.json"; }
+    std::string favorites_path() const { return data_dir_ + "/spotify/favorites.txt"; }
+
+    bool ensure_storage() {
+        if (mkdir(data_dir_.c_str(), 0700) != 0 && errno != EEXIST) return false;
+        const std::string dir = data_dir_ + "/spotify";
+        if (mkdir(dir.c_str(), 0700) != 0 && errno != EEXIST) return false;
+        struct stat st{};
+        return stat(dir.c_str(), &st) == 0 && S_ISDIR(st.st_mode) && chmod(dir.c_str(), 0700) == 0;
+    }
+
+    bool read_private_file(const std::string &path, std::string &text, std::size_t limit) {
+        const int fd = open(path.c_str(), O_RDONLY | O_NOFOLLOW);
+        if (fd < 0) return false;
+        struct stat st{};
+        if (fstat(fd, &st) != 0 || st.st_size < 0 || static_cast<std::uint64_t>(st.st_size) > limit) {
+            close(fd);
+            return false;
+        }
+        text.resize(static_cast<std::size_t>(st.st_size));
+        std::size_t offset = 0;
+        while (offset < text.size()) {
+            const ssize_t n = read(fd, &text[offset], text.size() - offset);
+            if (n <= 0) { close(fd); text.clear(); return false; }
+            offset += static_cast<std::size_t>(n);
+        }
+        close(fd);
+        return true;
+    }
+
+    bool write_private_file(const std::string &path, const std::string &text) {
+        const std::string temp = path + ".new";
+        const int fd = open(temp.c_str(), O_CREAT | O_TRUNC | O_WRONLY | O_NOFOLLOW, 0600);
+        if (fd < 0) return false;
+        (void)fchmod(fd, 0600);
+        std::size_t offset = 0;
+        while (offset < text.size()) {
+            const ssize_t n = write(fd, text.data() + offset, text.size() - offset);
+            if (n <= 0) { close(fd); unlink(temp.c_str()); return false; }
+            offset += static_cast<std::size_t>(n);
+        }
+        const int sync_rc = fsync(fd);
+        const int close_rc = close(fd);
+        const bool ok = sync_rc == 0 && close_rc == 0 && rename(temp.c_str(), path.c_str()) == 0;
+        if (!ok) unlink(temp.c_str());
+        else (void)chmod(path.c_str(), 0600);
+        return ok;
+    }
+
+    std::shared_ptr<cspot::LoginBlob> read_saved_login() {
+        std::string json;
+        if (!read_private_file(credential_path(), json, 64 * 1024)) return nullptr;
+        try {
+            auto blob = std::make_shared<cspot::LoginBlob>("GTA6-FM");
+            blob->loadJson(json);
+            if (blob->username.empty() || blob->authData.empty()) throw std::runtime_error("incomplete credentials");
+            return blob;
+        } catch (...) {
+            unlink(credential_path().c_str());
+            return nullptr;
+        }
+    }
+
+    bool save_login(const std::string &json) {
+        if (json.empty() || json.size() > 64 * 1024) return false;
+        return write_private_file(credential_path(), json);
+    }
+
+    std::string uri_name(const std::string &uri) const {
+        for (const auto &item : recent_) if (item.uri == uri) return item.name;
+        return leaf_name(uri);
+    }
+
+    void load_favorites() {
+        favorites_.clear();
+        std::string text;
+        if (read_private_file(favorites_path(), text, 8192)) {
+            std::size_t start = 0;
+            while (start < text.size() && favorites_.size() < SPOTIFY_CONTEXT_CAP) {
+                const std::size_t end = text.find('\n', start);
+                const std::string uri = text.substr(start, end == std::string::npos ? end : end - start);
+                start = end == std::string::npos ? text.size() : end + 1;
+                if (!valid_context_uri(uri)) continue;
+                if (std::none_of(favorites_.begin(), favorites_.end(), [&](const RecentItem &x) { return x.uri == uri; }))
+                    favorites_.push_back({uri, uri_name(uri), uri.rfind("spotify:album:", 0) == 0 ? SPOTIFY_CONTEXT_ALBUM : SPOTIFY_CONTEXT_PLAYLIST});
+            }
+        }
+        publish_lists();
+    }
+
+    void write_favorites() {
+        std::string text;
+        for (const auto &item : favorites_) text += item.uri + "\n";
+        if (!write_private_file(favorites_path(), text)) log("Could not save Spotify favorites");
+        publish_lists();
+    }
+
+    void set_favorite(const std::string &uri, bool favorite) {
+        if (!valid_context_uri(uri)) return;
+        auto found = std::find_if(favorites_.begin(), favorites_.end(), [&](const RecentItem &x) { return x.uri == uri; });
+        if (favorite) {
+            if (found == favorites_.end() && favorites_.size() < SPOTIFY_CONTEXT_CAP) {
+                const auto recent = std::find_if(recent_.begin(), recent_.end(), [&](const RecentItem &x) { return x.uri == uri; });
+                favorites_.push_back(recent != recent_.end() ? *recent : RecentItem{
+                    uri, uri_name(uri), uri.rfind("spotify:album:", 0) == 0 ? SPOTIFY_CONTEXT_ALBUM : SPOTIFY_CONTEXT_PLAYLIST});
+            }
+        } else if (found != favorites_.end()) {
+            favorites_.erase(found);
+        }
+        write_favorites();
+    }
+
+    Reply spclient_call(cspot::AccessKeyFetcher &keys, const std::string &path,
+                        const char *accept, const std::string *body = nullptr) {
+        Reply reply;
+        try {
+            auto request = [&](const std::string &token) {
+                bell::HTTPClient::Headers headers{{"Authorization", "Bearer " + token}};
+                if (accept) headers.push_back({"Accept", accept});
+                if (body) {
+                    headers.push_back({"Content-Type", "application/protobuf"});
+                    return bell::HTTPClient::post(kSpclient + path, headers,
+                        std::vector<std::uint8_t>(body->begin(), body->end()));
+                }
+                return bell::HTTPClient::get(kSpclient + path, headers);
+            };
+            std::string token = keys.getAccessKey();
+            if (token.empty()) return reply;
+            auto response = request(token);
+            if (!response) return reply;
+            if (response->statusCode() == 401) {
+                keys.updateAccessKey();
+                token = keys.getAccessKey();
+                if (token.empty()) return reply;
+                response = request(token);
+                if (!response) return reply;
+            }
+            reply.status = response->statusCode();
+            reply.body = std::string(response->body());
+            if (reply.body.size() > 8 * 1024 * 1024) {
+                reply.body.clear();
+                reply.status = 0;
+            }
+        } catch (...) {
+            log("Spotify request failed; the radio worker remains available");
+        }
+        return reply;
+    }
+
+    void refresh_recent() {
+        if (!ctx_) { refresh_pending_ = true; return; }
+        cspot::AccessKeyFetcher keys(ctx_);
+        const Reply home = spclient_call(keys,
+            "casita/v1/home/default?timezone=UTC&locale=en&mobile-only-dsa-enabled=false",
+            "application/protobuf");
+        if (home.status != 200) {
+            if (home.status == 401) reauthorize("Spotify login expired; pair this PS5 again");
+            else set_connection_failure("Spotify recent contexts are unavailable");
+            return;
+        }
+        const auto sections = service::home::parse_home(home.body);
+        std::vector<std::string> uris;
+        std::vector<std::string> recent_tracks;
+        /* Spot5 Home exposes the recent-context shelf in service order, newest first. */
+        for (const auto &section : sections) {
+            const std::string title = lower(section.title);
+            if (title.find("recent") == std::string::npos && title.find("played") == std::string::npos)
+                continue;
+            for (const auto &uri : section.uris) {
+                if ((uri.rfind("spotify:album:", 0) == 0 || uri.rfind("spotify:playlist:", 0) == 0) &&
+                    std::find(uris.begin(), uris.end(), uri) == uris.end())
+                    uris.push_back(uri);
+                else if (valid_track_uri(uri) &&
+                         std::find(recent_tracks.begin(), recent_tracks.end(), uri) == recent_tracks.end() &&
+                         recent_tracks.size() < 64)
+                    recent_tracks.push_back(uri);
+                if (uris.size() >= SPOTIFY_CONTEXT_CAP) break;
+            }
+            if (!uris.empty() || !recent_tracks.empty()) break;
+        }
+        if (uris.empty() && !recent_tracks.empty()) {
+            /* If Home returns only tracks, use the newest occurrence of each
+               album in that ordered shelf as its recency timestamp. */
+            const std::string country = ctx_->session->getCountryCode();
+            const std::string market = country.size() == 2 ? country : "US";
+            const std::string request = service::home::metadata_request(
+                recent_tracks, market, {service::home::kTrackV4});
+            const Reply metadata = spclient_call(keys, "extended-metadata/v0/extended-metadata",
+                                                 "application/protobuf", &request);
+            if (metadata.status == 401) {
+                reauthorize("Spotify login expired; pair this PS5 again");
+                return;
+            }
+            if (metadata.status != 200) {
+                set_connection_failure("Spotify track details are temporarily unavailable");
+                return;
+            }
+            std::map<std::string, screens::TrackRow> tracks;
+            service::home::parse_tracks(metadata.body, tracks);
+            for (const auto &track_uri : recent_tracks) {
+                const auto found = tracks.find(track_uri);
+                if (found == tracks.end() || found->second.album_uri.empty()) continue;
+                const std::string &album_uri = found->second.album_uri;
+                if (album_uri.rfind("spotify:album:", 0) == 0 &&
+                    std::find(uris.begin(), uris.end(), album_uri) == uris.end())
+                    uris.push_back(album_uri);
+                if (uris.size() >= SPOTIFY_CONTEXT_CAP) break;
+            }
+        }
+        std::vector<RecentItem> fresh;
+        if (!uris.empty()) {
+            const std::string country = ctx_->session->getCountryCode();
+            const std::string market = country.size() == 2 ? country : "US";
+            const std::string request = service::home::metadata_request(uris, market);
+            const Reply metadata = spclient_call(keys, "extended-metadata/v0/extended-metadata",
+                                                 "application/protobuf", &request);
+            if (metadata.status == 401) {
+                reauthorize("Spotify login expired; pair this PS5 again");
+                return;
+            }
+            if (metadata.status != 200) {
+                set_connection_failure("Spotify context details are temporarily unavailable");
+                return;
+            }
+            service::home::Entities entities;
+            service::home::parse_traits(metadata.body, entities, static_cast<std::int64_t>(now_ms()));
+            for (const auto &uri : uris) {
+                const auto entity = entities.find(uri);
+                if (entity == entities.end()) continue;
+                std::uint32_t kind = 0;
+                if (entity->second.type == "Album") kind = SPOTIFY_CONTEXT_ALBUM;
+                else if (entity->second.type == "Playlist") kind = SPOTIFY_CONTEXT_PLAYLIST;
+                if (!kind) continue;
+                fresh.push_back({uri, entity->second.title.empty() ? leaf_name(uri) : entity->second.title, kind});
+            }
+        }
+        recent_ = std::move(fresh);
+        for (auto &favorite : favorites_) favorite.name = uri_name(favorite.uri);
+        publish_lists();
+        set_status(SPOTIFY_STATUS_READY, recent_.empty()
+            ? "Connected · no recent album or playlist contexts found"
+            : "Connected · recent Spotify contexts updated");
+    }
+
+    bool resolve_context(const std::string &uri, std::vector<std::string> &tracks) {
+        if (!ctx_ || !valid_context_uri(uri)) return false;
+        cspot::AccessKeyFetcher keys(ctx_);
+        const Reply reply = spclient_call(keys, "context-resolve/v1/" + uri, nullptr);
+        if (reply.status == 401) {
+            reauthorize("Spotify login expired; pair this PS5 again");
+            return false;
+        }
+        if (reply.status != 200 || reply.body.size() > 8 * 1024 * 1024) {
+            if (reply.status == 0)
+                set_connection_failure("Spotify context is temporarily unavailable");
+            else
+                set_status(SPOTIFY_STATUS_ERROR, reply.status == 403
+                    ? "Spotify Premium is required to play this context"
+                    : "Could not load this Spotify context");
+            return false;
+        }
+        const Json json = Json::parse(reply.body, nullptr, false);
+        if (!json.is_object() || !json.contains("pages") || !json["pages"].is_array()) return false;
+        for (const auto &page : json["pages"]) {
+            if (!page.is_object()) continue;
+            const auto list = page.value("tracks", Json::array());
+            if (!list.is_array()) continue;
+            for (const auto &track : list) {
+                if (!track.is_object()) continue;
+                const std::string track_uri = track.value("uri", "");
+                if (valid_track_uri(track_uri))
+                    tracks.push_back(track_uri);
+                if (tracks.size() >= kMaxTracks) break;
+            }
+            if (tracks.size() >= kMaxTracks) break;
+        }
+        return !tracks.empty();
+    }
+
+    void set_track_event(const cspot::TrackInfo &info) {
+        played_track_.store(true, std::memory_order_release);
+        set_track(info.name, info.artist);
+        set_playing(true, desired_paused_.load(std::memory_order_acquire));
+        set_status(SPOTIFY_STATUS_READY, "Playing Spotify Premium audio");
+    }
+
+    void attach_session(const std::shared_ptr<cspot::LoginBlob> &blob) {
+        if (!blob) return;
+        set_status(SPOTIFY_STATUS_CONNECTING, "Connecting to Spotify");
+        std::shared_ptr<cspot::Context> context;
+        std::shared_ptr<cspot::SpircHandler> handler;
+        try {
+            context = cspot::Context::createFromBlob(blob);
+            context->config.clientId = kClientId;
+            context->config.volume = 65535;
+            context->config.audioFormat = AudioFormat::AudioFormat_OGG_VORBIS_320;
+            context->session->connectWithRandomAp();
+            context->config.authData = context->session->authenticate(blob);
+            if (context->config.authData.empty()) {
+                context->session->disconnect();
+                reauthorize("Spotify rejected the saved login; pair this PS5 again");
+                return;
+            }
+            const std::string saved = context->getCredentialsJson();
+            if (!save_login(saved)) log("Could not save refreshed Spotify credentials");
+
+            handler = std::make_shared<cspot::SpircHandler>(context);
+            handler->getTrackPlayer()->setDataCallback(
+                [this](std::uint8_t *data, std::size_t bytes, std::string_view) -> std::size_t {
+                    if (bytes % 4 != 0) return 0;
+                    return ring_.push(data, bytes / 4) ? bytes : 0;
+                });
+            handler->setEventHandler([this](std::unique_ptr<cspot::SpircHandler::Event> event) {
+                if (!event) return;
+                using Type = cspot::SpircHandler::EventType;
+                switch (event->eventType) {
+                case Type::PLAY_PAUSE: {
+                    const bool remote_paused = std::get<bool>(event->data);
+                    remote_pause_event_.store(remote_paused ? 1 : 0, std::memory_order_release);
+                    set_playing(true, desired_paused_.load(std::memory_order_acquire) || remote_paused);
+                    break;
+                }
+                case Type::TRACK_INFO:
+                    set_track_event(std::get<cspot::TrackInfo>(event->data));
+                    break;
+                case Type::FLUSH:
+                case Type::DISC:
+                    ring_.invalidate();
+                    invalidate_audio();
+                    if (event->eventType == Type::DISC)
+                        set_connection_failure("Spotify disconnected; reconnecting");
+                    break;
+                case Type::DEPLETED:
+                    depleted_.store(true, std::memory_order_release);
+                    break;
+                default:
+                    break;
+                }
+            });
+            context->session->startTask();
+            handler->setPause(true);
+            ctx_ = std::move(context);
+            handler_ = std::move(handler);
+            active_blob_ = blob;
+            pairing_.reset();
+            retry_at_ = Clock::time_point{};
+            set_status(SPOTIFY_STATUS_READY, "Connected to Spotify");
+            set_playing(!context_uri_.empty(), desired_paused_.load(std::memory_order_acquire));
+            if (refresh_pending_) {
+                refresh_pending_ = false;
+                refresh_recent();
+            }
+            if (!pending_uri_.empty()) {
+                const std::string uri = std::move(pending_uri_);
+                const bool shuffled = desired_shuffle_.load(std::memory_order_acquire);
+                load_context(uri, shuffled, false);
+            } else if (!context_uri_.empty() && !context_tracks_.empty()) {
+                start_resolved_order(shuffle_);
+            }
+        } catch (const std::exception &) {
+            if (handler) handler->disconnect();
+            else if (context) context->session->disconnect();
+            reset_session();
+            set_connection_failure("Spotify is unreachable; retrying");
+            retry_at_ = Clock::now() + std::chrono::seconds(5);
+        } catch (...) {
+            if (handler) handler->disconnect();
+            else if (context) context->session->disconnect();
+            reset_session();
+            set_connection_failure("Spotify connection failed; retrying");
+            retry_at_ = Clock::now() + std::chrono::seconds(5);
+        }
+    }
+
+    void reset_session() {
+        if (handler_) handler_->disconnect();
+        else if (ctx_) ctx_->session->disconnect();
+        handler_.reset();
+        ctx_.reset();
+        ring_.invalidate();
+        invalidate_audio();
+        set_track("", "");
+        set_playing(false, true);
+    }
+
+    void begin_pairing() {
+        std::string error;
+        set_status(SPOTIFY_STATUS_PAIRING, "Pair PS5 in the Spotify app on the same network");
+        pairing_ = Pairing::start("GTA6-FM", error);
+        if (!pairing_) {
+            set_status(SPOTIFY_STATUS_ERROR, error.empty() ? "Spotify pairing could not start" : error);
+            retry_at_ = Clock::now() + std::chrono::seconds(8);
+        }
+    }
+
+    void reauthorize(const std::string &message) {
+        if (!context_uri_.empty()) pending_uri_ = context_uri_;
+        reset_session();
+        unlink(credential_path().c_str());
+        active_blob_.reset();
+        credentials_available_.store(false, std::memory_order_release);
+        pairing_.reset();
+        const LinkState next = connection_failure_state(false, true);
+        set_status(next == LinkState::Reauthorize ? SPOTIFY_STATUS_REAUTHORIZE
+                                                   : SPOTIFY_STATUS_ERROR,
+                   message);
+        retry_at_ = Clock::now() + std::chrono::seconds(1);
+    }
+
+    void retry_connection() {
+        spotify_provider_snapshot snapshot{};
+        get_snapshot(&snapshot);
+        if (snapshot.status == SPOTIFY_STATUS_REAUTHORIZE) {
+            retry_at_ = Clock::now();
+            return;
+        }
+        if (snapshot.status == SPOTIFY_STATUS_ERROR) {
+            reauthorize("Pair again with a Spotify Premium account");
+            return;
+        }
+        if (!ctx_ && !active_blob_) {
+            pairing_.reset();
+            retry_at_ = Clock::now();
+            return;
+        }
+        retry_at_ = Clock::now();
+    }
+
+    void shuffle_tracks(std::vector<std::string> &out, bool shuffle) {
+        out = context_tracks_;
+        if (shuffle && out.size() > 1) {
+            const auto seed = static_cast<std::uint32_t>(now_ms() ^ (++shuffle_seed_ * 0x9e3779b9u));
+            std::minstd_rand random(seed ? seed : 1u);
+            std::shuffle(out.begin(), out.end(), random);
+        }
+    }
+
+    void start_resolved_order(bool shuffle) {
+        if (!handler_ || context_uri_.empty() || context_tracks_.empty()) return;
+        played_track_.store(false, std::memory_order_release);
+        shuffle_ = shuffle;
+        playback_order_.clear();
+        shuffle_tracks(playback_order_, shuffle_);
+        append_at_ = std::min(kQueueWindow, playback_order_.size());
+        const std::size_t first = std::min(kQueueWindow, playback_order_.size());
+        std::vector<std::string> window(playback_order_.begin(), playback_order_.begin() + static_cast<std::ptrdiff_t>(first));
+        handler_->setPause(true);
+        if (!handler_->loadContext(context_uri_, window, 0, shuffle_)) {
+            set_status(SPOTIFY_STATUS_ERROR, "Spotify could not start this context");
+            return;
+        }
+        handler_->setPause(desired_paused_.load(std::memory_order_acquire) ||
+                           !ring_.active());
+        depleted_.store(false, std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> guard(state_lock_);
+            state_.shuffle = shuffle_ ? 1u : 0u;
+        }
+        set_playing(true, desired_paused_.load(std::memory_order_acquire));
+        set_status(SPOTIFY_STATUS_READY, "Connected · Spotify Premium playback");
+    }
+
+    void load_context(const std::string &uri, bool shuffle, bool resolve) {
+        if (!valid_context_uri(uri)) return;
+        if (!ctx_ || !handler_) {
+            pending_uri_ = uri;
+            desired_shuffle_.store(shuffle, std::memory_order_release);
+            return;
+        }
+        if (resolve || context_uri_ != uri) {
+            set_status(SPOTIFY_STATUS_CONNECTING, "Loading Spotify context");
+            std::vector<std::string> tracks;
+            if (!resolve_context(uri, tracks)) return;
+            context_uri_ = uri;
+            context_tracks_ = std::move(tracks);
+        }
+        if (context_tracks_.empty()) {
+            set_status(SPOTIFY_STATUS_ERROR, "Spotify context has no playable tracks");
+            return;
+        }
+        start_resolved_order(shuffle);
+    }
+
+    void refill_queue() {
+        if (!handler_ || playback_order_.empty()) return;
+        if (depleted_.exchange(false, std::memory_order_acq_rel)) {
+            if (!played_track_.load(std::memory_order_acquire)) {
+                set_status(SPOTIFY_STATUS_ERROR,
+                    "No playable tracks. Spotify Premium 320 kbps audio is required");
+                if (handler_) handler_->setPause(true);
+                ring_.invalidate();
+                return;
+            }
+            start_resolved_order(shuffle_); // in-order loops; shuffle gets a fresh permutation.
+            return;
+        }
+        if (append_at_ >= playback_order_.size() ||
+            handler_->getTrackQueue()->tracksRemaining() > kAppendThreshold)
+            return;
+        const std::size_t end = std::min(playback_order_.size(), append_at_ + kQueueWindow);
+        std::vector<std::string> window(
+            playback_order_.begin() + static_cast<std::ptrdiff_t>(append_at_),
+            playback_order_.begin() + static_cast<std::ptrdiff_t>(end));
+        handler_->appendToContext(window);
+        append_at_ = end;
+    }
+
+    void refresh_recent_if_ready() {
+        if (refresh_pending_ && ctx_ && handler_) {
+            refresh_pending_ = false;
+            refresh_recent();
+        }
+    }
+
+    void process(const Command &command) {
+        switch (command.type) {
+        case CommandType::menu_open:
+        case CommandType::refresh:
+            refresh_pending_ = true;
+            refresh_recent_if_ready();
+            break;
+        case CommandType::retry_pairing:
+            retry_connection();
+            break;
+        case CommandType::load_context:
+            load_context(command.uri, command.arg != 0, true);
+            break;
+        case CommandType::favorite:
+            set_favorite(command.uri, command.arg != 0);
+            break;
+        case CommandType::active:
+            if (handler_) handler_->setPause(command.arg == 0 || desired_paused_.load(std::memory_order_acquire));
+            break;
+        case CommandType::pause:
+            if (handler_) handler_->setPause(command.arg != 0 || !ring_.active());
+            set_playing(!context_uri_.empty(), command.arg != 0);
+            break;
+        case CommandType::next:
+            if (handler_) handler_->nextSong();
+            break;
+        case CommandType::previous:
+            if (handler_) handler_->previousSong();
+            break;
+        case CommandType::shuffle:
+            if (shuffle_ != (command.arg != 0)) load_context(context_uri_, command.arg != 0, false);
+            break;
+        }
+    }
+
+    void run() {
+        if (!ensure_storage()) {
+            set_status(SPOTIFY_STATUS_ERROR, "Private Spotify storage could not be secured");
+            running_.store(false, std::memory_order_release);
+            return;
+        }
+        load_favorites();
+        active_blob_ = read_saved_login();
+        credentials_available_.store(active_blob_ != nullptr, std::memory_order_release);
+        if (active_blob_) {
+            set_status(SPOTIFY_STATUS_CONNECTING, "Connecting to saved Spotify account");
+            attach_session(active_blob_);
+        } else {
+            begin_pairing();
+        }
+
+        while (running_.load(std::memory_order_acquire)) {
+            Command command{};
+            while (commands_.pop(command)) process(command);
+
+            const int remote_pause = remote_pause_event_.exchange(-1, std::memory_order_acq_rel);
+            if (remote_pause == 0 && handler_ &&
+                (desired_paused_.load(std::memory_order_acquire) || !ring_.active()))
+                handler_->setPause(true);
+
+            if (pairing_) {
+                std::string error;
+                auto login = pairing_->take_login(error);
+                if (!error.empty()) set_status(SPOTIFY_STATUS_ERROR, error);
+                if (login) {
+                    active_blob_ = login;
+                    credentials_available_.store(true, std::memory_order_release);
+                    attach_session(login);
+                } else if (pairing_ && pairing_->lost()) {
+                    pairing_.reset();
+                    retry_at_ = Clock::now() + std::chrono::seconds(2);
+                    set_status(SPOTIFY_STATUS_DISCONNECTED, "Pairing ended; restart pairing from Spotify");
+                }
+            }
+
+            if (ctx_ && handler_) {
+                try {
+                    ctx_->session->handlePacket();
+                    if (!ctx_->session->isConnected()) {
+                        set_connection_failure("Spotify disconnected; reconnecting");
+                        if (retry_at_ == Clock::time_point{})
+                            retry_at_ = Clock::now() + std::chrono::seconds(5);
+                        if (Clock::now() >= retry_at_) {
+                            auto retry_blob = active_blob_;
+                            reset_session();
+                            retry_at_ = Clock::time_point{};
+                            attach_session(retry_blob);
+                        }
+                    } else {
+                        refill_queue();
+                        refresh_recent_if_ready();
+                    }
+                } catch (...) {
+                    set_connection_failure("Spotify connection lost; reconnecting");
+                    reset_session();
+                    retry_at_ = Clock::now() + std::chrono::seconds(5);
+                }
+            } else if (Clock::now() >= retry_at_) {
+                if (active_blob_) attach_session(active_blob_);
+                else if (!pairing_) begin_pairing();
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        reset_session();
+        pairing_.reset();
+    }
+
+    std::string data_dir_;
+    spotify_provider_log_fn logger_ = nullptr;
+    std::atomic<bool> running_{false};
+    std::atomic<bool> desired_paused_{true};
+    std::atomic<bool> desired_shuffle_{false};
+    std::atomic<bool> credentials_available_{false};
+    std::atomic<bool> depleted_{false};
+    std::atomic<bool> played_track_{false};
+    std::atomic<int> remote_pause_event_{-1};
+    CommandRing commands_;
+    PcmBlockRing ring_;
+    std::thread worker_;
+    std::mutex state_lock_;
+    spotify_provider_snapshot state_{};
+    std::unique_ptr<Pairing> pairing_;
+    std::shared_ptr<cspot::LoginBlob> active_blob_;
+    std::shared_ptr<cspot::Context> ctx_;
+    std::shared_ptr<cspot::SpircHandler> handler_;
+    std::vector<RecentItem> recent_;
+    std::vector<RecentItem> favorites_;
+    std::string pending_uri_;
+    std::string context_uri_;
+    std::vector<std::string> context_tracks_;
+    std::vector<std::string> playback_order_;
+    std::size_t append_at_ = 0;
+    std::uint32_t shuffle_seed_ = 0;
+    bool shuffle_ = false;
+    bool refresh_pending_ = false;
+    Clock::time_point retry_at_{};
+};
+
+Provider g_provider;
+
+} // namespace
+
+void provider_log(const char *message) {
+    if (message) g_provider.external_log(message);
+}
+
+} // namespace gta6fm::spotify
+
+extern "C" {
+int spotify_provider_start(const char *data_dir, spotify_provider_log_fn logger) {
+    return gta6fm::spotify::g_provider.start(data_dir, logger);
+}
+void spotify_provider_shutdown(void) { gta6fm::spotify::g_provider.shutdown(); }
+void spotify_provider_menu_open(void) { gta6fm::spotify::g_provider.enqueue(gta6fm::spotify::CommandType::menu_open); }
+void spotify_provider_refresh(void) { gta6fm::spotify::g_provider.enqueue(gta6fm::spotify::CommandType::refresh); }
+void spotify_provider_retry_pairing(void) { gta6fm::spotify::g_provider.enqueue(gta6fm::spotify::CommandType::retry_pairing); }
+int spotify_provider_select_context(const char *uri, int shuffle) {
+    if (!uri || (std::strncmp(uri, "spotify:album:", 14) != 0 &&
+                 std::strncmp(uri, "spotify:playlist:", 17) != 0)) return -1;
+    return gta6fm::spotify::g_provider.select(uri, shuffle != 0) ? 0 : -1;
+}
+int spotify_provider_favorite(const char *uri, int favorite) {
+    if (!uri) return -1;
+    return gta6fm::spotify::g_provider.enqueue(gta6fm::spotify::CommandType::favorite, favorite, uri) ? 0 : -1;
+}
+void spotify_provider_set_active(int active) { gta6fm::spotify::g_provider.set_active(active != 0); }
+void spotify_provider_set_paused(int paused) { gta6fm::spotify::g_provider.set_paused(paused != 0); }
+void spotify_provider_next(void) { gta6fm::spotify::g_provider.next(); }
+void spotify_provider_previous(void) { gta6fm::spotify::g_provider.previous(); }
+void spotify_provider_set_shuffle(int shuffle) { gta6fm::spotify::g_provider.set_shuffle(shuffle != 0); }
+size_t spotify_provider_read_pcm(int16_t *stereo, size_t max_frames) {
+    return gta6fm::spotify::g_provider.read_pcm(stereo, max_frames);
+}
+void spotify_provider_get_snapshot(spotify_provider_snapshot *snapshot) {
+    gta6fm::spotify::g_provider.get_snapshot(snapshot);
+}
+}

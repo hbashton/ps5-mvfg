@@ -1,0 +1,170 @@
+/* Spotify handoff and playback policy. Kept independent of CSpot for host tests. */
+// SPDX-License-Identifier: GPL-3.0-or-later
+#pragma once
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <random>
+#include <vector>
+
+namespace gta6fm::spotify {
+
+class PcmBlockRing {
+public:
+    static constexpr std::uint32_t kSlots = 8;
+    static constexpr std::uint32_t kFramesPerBlock = 4096;
+
+    bool push(const void *samples, std::size_t frames) noexcept {
+        if (!samples || !frames || !active_.load(std::memory_order_acquire))
+            return false;
+        const std::uint32_t generation = generation_.load(std::memory_order_acquire);
+        const std::uint32_t head = head_.load(std::memory_order_relaxed);
+        const std::uint32_t tail = tail_.load(std::memory_order_acquire);
+        const std::size_t needed = 1 + (frames - 1) / kFramesPerBlock;
+        const std::uint32_t occupied = static_cast<std::uint32_t>(head - tail);
+        if (needed > kSlots || occupied > kSlots || needed > kSlots - occupied)
+            return false;
+
+        std::size_t offset = 0;
+        const auto *source = static_cast<const unsigned char *>(samples);
+        for (std::size_t n = 0; n < needed; ++n) {
+            Block &block = blocks_[(head + static_cast<std::uint32_t>(n)) % kSlots];
+            const std::size_t count = std::min<std::size_t>(kFramesPerBlock, frames - offset);
+            std::memcpy(block.samples.data(), source + offset * 4, count * 4);
+            block.frames = static_cast<std::uint32_t>(count);
+            block.generation = generation;
+            offset += count;
+        }
+        /* Publish the whole callback at once; retries cannot duplicate a prefix. */
+        head_.store(head + static_cast<std::uint32_t>(needed), std::memory_order_release);
+        return true;
+    }
+
+    std::size_t pop(std::int16_t *samples, std::size_t max_frames) noexcept {
+        if (!samples || !max_frames)
+            return 0;
+        std::size_t copied = 0;
+        while (copied < max_frames) {
+            const std::uint32_t tail = tail_.load(std::memory_order_relaxed);
+            const std::uint32_t head = head_.load(std::memory_order_acquire);
+            if (tail == head)
+                break;
+            Block &block = blocks_[tail % kSlots];
+            const bool current = active_.load(std::memory_order_acquire) &&
+                block.generation == generation_.load(std::memory_order_acquire);
+            if (!current || consumer_offset_ >= block.frames) {
+                consumer_offset_ = 0;
+                tail_.store(tail + 1u, std::memory_order_release);
+                continue;
+            }
+            const std::size_t count = std::min<std::size_t>(
+                max_frames - copied, block.frames - consumer_offset_);
+            std::copy_n(block.samples.data() + consumer_offset_ * 2, count * 2,
+                        samples + copied * 2);
+            copied += count;
+            consumer_offset_ += static_cast<std::uint32_t>(count);
+            if (consumer_offset_ == block.frames) {
+                consumer_offset_ = 0;
+                tail_.store(tail + 1u, std::memory_order_release);
+            }
+        }
+        return copied;
+    }
+
+    /* Called by the sole consumer before changing sources. A callback already
+       in flight may publish its old block afterward; generation tags discard it. */
+    void set_active(bool active) noexcept {
+        const bool old = active_.exchange(active, std::memory_order_acq_rel);
+        if (old == active)
+            return;
+        generation_.fetch_add(1u, std::memory_order_acq_rel);
+        if (!active) {
+            const std::uint32_t head = head_.load(std::memory_order_acquire);
+            tail_.store(head, std::memory_order_release);
+            consumer_offset_ = 0;
+        }
+    }
+
+    /* Consumer-side flush: source changes and pause transitions run on the
+       radio worker, which owns tail_ and consumer_offset_. */
+    void flush() noexcept {
+        generation_.fetch_add(1u, std::memory_order_acq_rel);
+        const std::uint32_t head = head_.load(std::memory_order_acquire);
+        tail_.store(head, std::memory_order_release);
+        consumer_offset_ = 0;
+    }
+
+    /* Producer-side invalidation for CSpot seek/track-flush events. It never
+       touches consumer-owned state; the consumer drops the tagged old blocks. */
+    void invalidate() noexcept {
+        generation_.fetch_add(1u, std::memory_order_acq_rel);
+    }
+
+    bool active() const noexcept { return active_.load(std::memory_order_acquire); }
+
+private:
+    struct Block {
+        std::array<std::int16_t, kFramesPerBlock * 2> samples{};
+        std::uint32_t frames = 0;
+        std::uint32_t generation = 0;
+    };
+
+    std::array<Block, kSlots> blocks_{};
+    alignas(64) std::atomic<std::uint32_t> head_{0}; // producer-owned
+    alignas(64) std::atomic<std::uint32_t> tail_{0}; // consumer-owned
+    std::atomic<std::uint32_t> generation_{0};
+    std::atomic<bool> active_{false};
+    std::uint32_t consumer_offset_ = 0;
+};
+
+class PauseTracker {
+public:
+    bool update(bool source_active, bool user_paused, bool automatic_paused) noexcept {
+        const bool next = !source_active || user_paused || automatic_paused;
+        if (next == paused_)
+            return false;
+        paused_ = next;
+        return true;
+    }
+    bool paused() const noexcept { return paused_; }
+private:
+    bool paused_ = true;
+};
+
+enum class LinkState : std::uint8_t { Pairing, Connecting, Ready, Disconnected, Reauthorize };
+
+inline bool token_expired(std::uint64_t now_ms, std::uint64_t expires_ms) noexcept {
+    return expires_ms == 0 || now_ms >= expires_ms;
+}
+
+/* Spotify metadata.pb.h defines OGG_VORBIS_320 as value 2. This gate keeps a
+   missing 320 file from silently falling back to a free tier's 96 kbps stream. */
+inline constexpr bool is_premium_audio_candidate(std::uint32_t file_format,
+                                                  std::uint32_t requested_format) noexcept {
+    constexpr std::uint32_t kOggVorbis320 = 2;
+    return file_format == kOggVorbis320 && requested_format == kOggVorbis320;
+}
+
+inline constexpr LinkState connection_failure_state(bool has_saved_credentials,
+                                                     bool credentials_rejected) noexcept {
+    if (credentials_rejected) return LinkState::Reauthorize;
+    return has_saved_credentials ? LinkState::Disconnected : LinkState::Pairing;
+}
+
+inline std::vector<std::size_t> make_order(std::size_t count, bool shuffle,
+                                           std::uint32_t seed) {
+    std::vector<std::size_t> order(count);
+    for (std::size_t i = 0; i < count; ++i)
+        order[i] = i;
+    if (shuffle && count > 1) {
+        std::minstd_rand random(seed ? seed : 1u);
+        std::shuffle(order.begin(), order.end(), random);
+    }
+    return order;
+}
+
+} // namespace gta6fm::spotify

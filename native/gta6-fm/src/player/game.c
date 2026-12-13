@@ -1600,16 +1600,16 @@ int game_bridge_native_ready(void) {
 
 int game_wait_bridge(void) {
     if (!g_mvfg_detected) return 0;
-    L("game: waiting for MVFG v2 bridge handshake...");
+    L("game: waiting for MVFG v3 bridge handshake...");
     for (int i = 0; i < 20; i++) {
         if (game_bridge_native_ready()) {
             bridge_dmap_resolve();
-            L("game: MVFG v2 bridge ready after %d.%ds", i / 2, (i % 2) * 5);
+            L("game: MVFG v3 bridge ready after %d.%ds", i / 2, (i % 2) * 5);
             return 1;
         }
         usleep(500000);
     }
-    L("game: MVFG v2 bridge not ready after 10s — proceeding without native menu; retrying in background");
+    L("game: MVFG v3 bridge not ready after 10s — proceeding without native menu; retrying in background");
     return -1;
 }
 void game_kern_lock(void)   { kern_lock(); }

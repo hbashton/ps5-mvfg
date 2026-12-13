@@ -17,7 +17,7 @@
 
 See [`../../BUILD.md`](../../BUILD.md) for the integrated architecture and build steps. MVFG owns the FM settings
 menu; `native/gta6-fm/gta6fm.elf` is still a separate companion payload. The ELFs in `release/` are upstream
-prebuilt artifacts and do not contain this checkout's v2 bridge or native MVFG menu integration. Build from source
+prebuilt artifacts and do not contain this checkout's v3 bridge or native MVFG menu integration. Build from source
 for this integration.
 
 The feature listings and standalone overlay details below are inherited from upstream GTA6-FM. In this integrated
@@ -26,7 +26,7 @@ build, use the controller mappings and deployment steps below; the FM settings m
 ## What It Does
 
 GTA6-FM injects a **Custom** station into GTA VI's radio wheel and streams local or internet audio. In this integrated
-build, MVFG 0.9 renders the compact radio settings page and sends playback commands through the v2 bridge. The older
+build, MVFG 0.9 renders the compact radio settings page and sends playback commands through the v3 bridge. The older
 GTA6-FM overlay menu is kept out of the coexistence path.
 
 **No game files are modified.** Everything runs in memory and is gone on reboot.

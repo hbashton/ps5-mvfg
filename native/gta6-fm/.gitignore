@@ -2,4 +2,6 @@
 *.o
 *.d
 icon.png
+/build/
+/.deps/
 # The upstream release ELFs predate the v2 bridge integration; build this tree from source.

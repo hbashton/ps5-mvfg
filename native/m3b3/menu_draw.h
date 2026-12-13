@@ -180,6 +180,7 @@ struct md_item
  * reads only the selected row and emits a bounded command. */
 static md_item g_md_fm_rows[MD_MAX_ITEMS];
 static volatile int g_md_fm_count = 0;
+static volatile bool g_md_fm_picker_open = false;
 static const char *const MD_GEN_NAMES[3] = {"MOTION", "LSFG", "FSR3"};
 static const md_item MD_IT[IT_COUNT] = {
     {"★", "Preset", 0, {}, ""}, /* values and help from md_state: the built-in presets and the players' own */
@@ -879,7 +880,8 @@ static void md_render(uint16_t *cv, const md_view &v)
     md_text(cv, MF_FOOT, L, yf, "MENU BY", FOOT, 4.f);
     md_image(cv, g_mf_xlogo, (int)(xl + 0.5f), (int)yf + 3, md_rgb{200, 206, 225}, 1.f);
     md_text(cv, MF_FOOT, xl + MF_XLOGO_BOX + 14, yf, "@SWORD_PDF", md_rgb{190, 196, 220}, 3.f);
-    const char *hint = (v.page && v.page != MD_PAGE_FM) ? "○  BACK" : "○  CLOSE";
+    const char *hint = (v.page && v.page != MD_PAGE_FM) ||
+        (v.page == MD_PAGE_FM && g_md_fm_picker_open) ? "○  BACK" : "○  CLOSE";
     const float hw_ = md_text_w(MF_FOOT, hint, 2.f) + 36.f;
     md_capsule(cv, MD_W - L - hw_ / 2.f + 6.f, yf + 14.f, hw_ / 2.f, 22.f, 22.f, FOOT, 0.f, 1.f, 0.f, 0.8f, 0.8f);
     md_text(cv, MF_FOOT, MD_W - L - hw_ + 24.f, yf, hint, md_rgb{160, 168, 196}, 2.f);
