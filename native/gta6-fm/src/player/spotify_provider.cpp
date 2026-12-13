@@ -20,6 +20,7 @@
 #include <memory>
 #include <map>
 #include <mutex>
+#include <new>
 #include <string>
 #include <stdexcept>
 #include <thread>
@@ -48,6 +49,7 @@ constexpr std::size_t kCommandCap = 32;
 constexpr std::size_t kMaxTracks = 2048;
 constexpr std::size_t kQueueWindow = 100;
 constexpr std::size_t kAppendThreshold = 24;
+constexpr std::size_t kMaxHttpBody = 8 * 1024 * 1024;
 constexpr const char *kClientId = "65b708073fc0480ea92a077233ca87bd";
 constexpr const char *kSpclient = "https://spclient.wg.spotify.com/";
 
@@ -64,28 +66,53 @@ struct Command {
 
 class CommandRing {
 public:
+    CommandRing() noexcept {
+        for (std::uint32_t i = 0; i < kCommandCap; ++i)
+            commands_[i].sequence.store(i, std::memory_order_relaxed);
+    }
+
     bool push(const Command &command) noexcept {
-        const std::uint32_t head = write_.load(std::memory_order_relaxed);
-        const std::uint32_t tail = read_.load(std::memory_order_acquire);
-        if (static_cast<std::uint32_t>(head - tail) >= kCommandCap)
-            return false;
-        commands_[head % kCommandCap] = command;
-        write_.store(head + 1u, std::memory_order_release);
+        std::uint32_t pos = write_.load(std::memory_order_relaxed);
+        Cell *cell = nullptr;
+        for (;;) {
+            cell = &commands_[pos % kCommandCap];
+            const std::uint32_t sequence = cell->sequence.load(std::memory_order_acquire);
+            const std::int32_t difference = static_cast<std::int32_t>(sequence - pos);
+            if (difference == 0) {
+                if (write_.compare_exchange_weak(pos, pos + 1u,
+                        std::memory_order_relaxed, std::memory_order_relaxed))
+                    break;
+            } else if (difference < 0) {
+                return false;
+            } else {
+                pos = write_.load(std::memory_order_relaxed);
+            }
+        }
+        cell->command = command;
+        cell->sequence.store(pos + 1u, std::memory_order_release);
         return true;
     }
+
     bool pop(Command &command) noexcept {
-        const std::uint32_t tail = read_.load(std::memory_order_relaxed);
-        const std::uint32_t head = write_.load(std::memory_order_acquire);
-        if (tail == head)
+        const std::uint32_t pos = read_;
+        Cell &cell = commands_[pos % kCommandCap];
+        const std::uint32_t sequence = cell.sequence.load(std::memory_order_acquire);
+        if (static_cast<std::int32_t>(sequence - (pos + 1u)) != 0)
             return false;
-        command = commands_[tail % kCommandCap];
-        read_.store(tail + 1u, std::memory_order_release);
+        command = cell.command;
+        cell.sequence.store(pos + kCommandCap, std::memory_order_release);
+        read_ = pos + 1u;
         return true;
     }
+
 private:
-    std::array<Command, kCommandCap> commands_{};
+    struct Cell {
+        std::atomic<std::uint32_t> sequence{0};
+        Command command{};
+    };
+    std::array<Cell, kCommandCap> commands_{};
     alignas(64) std::atomic<std::uint32_t> write_{0};
-    alignas(64) std::atomic<std::uint32_t> read_{0};
+    std::uint32_t read_ = 0; // single provider-worker consumer
 };
 
 struct Reply {
@@ -147,12 +174,12 @@ public:
     void external_log(const char *message) { log(message); }
 
     int start(const char *dir, spotify_provider_log_fn logger) {
-        if (running_.load(std::memory_order_acquire)) return 0;
-        if (worker_.joinable()) worker_.join();
-        data_dir_ = dir && dir[0] ? dir : "/data/gta6-fm";
-        logger_ = logger;
-        running_.store(true, std::memory_order_release);
         try {
+            if (running_.load(std::memory_order_acquire)) return 0;
+            if (worker_.joinable()) worker_.join();
+            data_dir_ = dir && dir[0] ? dir : "/data/gta6-fm";
+            logger_ = logger;
+            running_.store(true, std::memory_order_release);
             worker_ = std::thread(&Provider::run, this);
         } catch (...) {
             running_.store(false, std::memory_order_release);
@@ -163,10 +190,9 @@ public:
 
     void shutdown() {
         running_.store(false, std::memory_order_release);
-        if (worker_.joinable()) worker_.join();
         ring_.set_active(false);
-        reset_session();
-        pairing_.reset();
+        ring_.flush();
+        if (worker_.joinable()) worker_.join();
     }
 
     bool enqueue(CommandType type, int arg = 0, const char *uri = nullptr) {
@@ -182,31 +208,57 @@ public:
     }
 
     void set_active(bool active) {
-        const bool was_active = ring_.active();
-        ring_.set_active(active);
+        const bool was_active = desired_active_.exchange(active, std::memory_order_acq_rel);
         if (was_active == active) return;
+        transport_dirty_.store(true, std::memory_order_release);
+        if (!active) {
+            ring_.set_active(false);
+            ring_.flush();
+            invalidate_audio();
+        }
         enqueue(CommandType::active, active ? 1 : 0);
     }
     void set_paused(bool paused) {
         const bool was_paused = desired_paused_.exchange(paused, std::memory_order_acq_rel);
         if (was_paused == paused) return;
+        transport_dirty_.store(true, std::memory_order_release);
         if (paused) {
+            ring_.set_active(false);
             ring_.flush();
             invalidate_audio();
         }
         enqueue(CommandType::pause, paused ? 1 : 0);
     }
     bool select(const char *uri, bool shuffle) {
+        /* Keep the old producer gated until the worker has stopped it and
+           installed the new context. */
+        desired_active_.store(true, std::memory_order_release);
+        transport_dirty_.store(true, std::memory_order_release);
+        ring_.set_active(false);
         ring_.flush();
-        ring_.set_active(true);
         invalidate_audio();
         desired_shuffle_.store(shuffle, std::memory_order_release);
-        return enqueue(CommandType::load_context, shuffle ? 1 : 0, uri);
+        return enqueue(CommandType::active, 0) &&
+               enqueue(CommandType::load_context, shuffle ? 1 : 0, uri);
     }
-    void next() { ring_.flush(); invalidate_audio(); enqueue(CommandType::next); }
-    void previous() { ring_.flush(); invalidate_audio(); enqueue(CommandType::previous); }
+    void next() {
+        ring_.set_active(false);
+        ring_.flush();
+        invalidate_audio();
+        transport_dirty_.store(true, std::memory_order_release);
+        enqueue(CommandType::next);
+    }
+    void previous() {
+        ring_.set_active(false);
+        ring_.flush();
+        invalidate_audio();
+        transport_dirty_.store(true, std::memory_order_release);
+        enqueue(CommandType::previous);
+    }
     void set_shuffle(bool shuffle) {
         desired_shuffle_.store(shuffle, std::memory_order_release);
+        transport_dirty_.store(true, std::memory_order_release);
+        ring_.set_active(false);
         ring_.flush();
         invalidate_audio();
         enqueue(CommandType::shuffle, shuffle ? 1 : 0);
@@ -234,6 +286,25 @@ private:
         std::lock_guard<std::mutex> guard(state_lock_);
         state_.status = status;
         copy_text(state_.detail, sizeof(state_.detail), detail);
+    }
+
+    void set_failure_status(const char *detail) noexcept {
+        try {
+            std::lock_guard<std::mutex> guard(state_lock_);
+            state_.status = SPOTIFY_STATUS_ERROR;
+            const std::size_t n = std::min<std::size_t>(sizeof(state_.detail) - 1,
+                detail ? std::strlen(detail) : 0);
+            if (n) std::memcpy(state_.detail, detail, n);
+            state_.detail[n] = 0;
+            state_.playing = 0;
+            state_.paused = 1;
+            state_.track[0] = 0;
+            state_.artist[0] = 0;
+            ++state_.audio_revision;
+            if (state_.audio_revision == 0) ++state_.audio_revision;
+        } catch (...) {
+            /* Preserve the C ABI and let local playback continue on failure. */
+        }
     }
 
     void set_connection_failure(const std::string &detail) {
@@ -294,18 +365,29 @@ private:
         const std::string dir = data_dir_ + "/spotify";
         if (mkdir(dir.c_str(), 0700) != 0 && errno != EEXIST) return false;
         struct stat st{};
-        return stat(dir.c_str(), &st) == 0 && S_ISDIR(st.st_mode) && chmod(dir.c_str(), 0700) == 0;
+        if (lstat(dir.c_str(), &st) != 0 || !S_ISDIR(st.st_mode) ||
+            chmod(dir.c_str(), 0700) != 0)
+            return false;
+        return lstat(dir.c_str(), &st) == 0 && S_ISDIR(st.st_mode) &&
+            (st.st_mode & 0777) == 0700;
     }
 
     bool read_private_file(const std::string &path, std::string &text, std::size_t limit) {
-        const int fd = open(path.c_str(), O_RDONLY | O_NOFOLLOW);
+        const int fd = open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
         if (fd < 0) return false;
         struct stat st{};
-        if (fstat(fd, &st) != 0 || st.st_size < 0 || static_cast<std::uint64_t>(st.st_size) > limit) {
+        if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 ||
+            static_cast<std::uint64_t>(st.st_size) > limit) {
             close(fd);
             return false;
         }
-        text.resize(static_cast<std::size_t>(st.st_size));
+        try {
+            text.resize(static_cast<std::size_t>(st.st_size));
+        } catch (...) {
+            close(fd);
+            text.clear();
+            return false;
+        }
         std::size_t offset = 0;
         while (offset < text.size()) {
             const ssize_t n = read(fd, &text[offset], text.size() - offset);
@@ -423,9 +505,15 @@ private:
                 response = request(token);
                 if (!response) return reply;
             }
+            /* HTTPClient::body() allocates contentLength() bytes. Reject an
+               oversized response before asking it to allocate/read the body. */
+            if (response->hasContentLength() && response->contentLength() > kMaxHttpBody) {
+                log("Spotify response exceeded the provider's memory limit");
+                return reply;
+            }
             reply.status = response->statusCode();
             reply.body = std::string(response->body());
-            if (reply.body.size() > 8 * 1024 * 1024) {
+            if (reply.body.size() > kMaxHttpBody) {
                 reply.body.clear();
                 reply.status = 0;
             }
@@ -551,11 +639,13 @@ private:
         if (!json.is_object() || !json.contains("pages") || !json["pages"].is_array()) return false;
         for (const auto &page : json["pages"]) {
             if (!page.is_object()) continue;
-            const auto list = page.value("tracks", Json::array());
-            if (!list.is_array()) continue;
-            for (const auto &track : list) {
+            const auto list = page.find("tracks");
+            if (list == page.end() || !list->is_array()) continue;
+            for (const auto &track : *list) {
                 if (!track.is_object()) continue;
-                const std::string track_uri = track.value("uri", "");
+                const auto track_uri_value = track.find("uri");
+                if (track_uri_value == track.end() || !track_uri_value->is_string()) continue;
+                const std::string track_uri = track_uri_value->get<std::string>();
                 if (valid_track_uri(track_uri))
                     tracks.push_back(track_uri);
                 if (tracks.size() >= kMaxTracks) break;
@@ -661,12 +751,16 @@ private:
     }
 
     void reset_session() {
+        ring_.set_active(false);
+        ring_.flush();
+        invalidate_audio();
         if (handler_) handler_->disconnect();
         else if (ctx_) ctx_->session->disconnect();
         handler_.reset();
         ctx_.reset();
-        ring_.invalidate();
-        invalidate_audio();
+        transport_blocked_ = true;
+        transport_applied_ = false;
+        transport_dirty_.store(true, std::memory_order_release);
         set_track("", "");
         set_playing(false, true);
     }
@@ -725,6 +819,10 @@ private:
 
     void start_resolved_order(bool shuffle) {
         if (!handler_ || context_uri_.empty() || context_tracks_.empty()) return;
+        ring_.set_active(false);
+        ring_.flush();
+        transport_blocked_ = true;
+        transport_applied_ = false;
         played_track_.store(false, std::memory_order_release);
         shuffle_ = shuffle;
         playback_order_.clear();
@@ -737,15 +835,38 @@ private:
             set_status(SPOTIFY_STATUS_ERROR, "Spotify could not start this context");
             return;
         }
-        handler_->setPause(desired_paused_.load(std::memory_order_acquire) ||
-                           !ring_.active());
+        /* loadContext resets TrackPlayer and waits out its data callback. Only
+           now may a newly selected source publish PCM to GTA6-FM. */
+        ring_.flush();
+        transport_blocked_ = false;
+        transport_applied_ = false;
+        apply_transport_state();
         depleted_.store(false, std::memory_order_release);
         {
             std::lock_guard<std::mutex> guard(state_lock_);
             state_.shuffle = shuffle_ ? 1u : 0u;
         }
-        set_playing(true, desired_paused_.load(std::memory_order_acquire));
         set_status(SPOTIFY_STATUS_READY, "Connected · Spotify Premium playback");
+    }
+
+    void apply_transport_state() {
+        if (!handler_) {
+            ring_.set_active(false);
+            transport_applied_ = false;
+            return;
+        }
+        const bool should_play = !context_uri_.empty() &&
+            desired_active_.load(std::memory_order_acquire) &&
+            !desired_paused_.load(std::memory_order_acquire) && !transport_blocked_;
+        const bool dirty = transport_dirty_.exchange(false, std::memory_order_acq_rel);
+        if (!transport_applied_ || dirty || transport_should_play_ != should_play) {
+            if (should_play) ring_.flush();
+            handler_->setPause(!should_play);
+            ring_.set_active(should_play);
+            transport_should_play_ = should_play;
+            transport_applied_ = true;
+        }
+        set_playing(!context_uri_.empty(), !should_play);
     }
 
     void load_context(const std::string &uri, bool shuffle, bool resolve) {
@@ -755,6 +876,12 @@ private:
             desired_shuffle_.store(shuffle, std::memory_order_release);
             return;
         }
+        transport_blocked_ = true;
+        transport_applied_ = false;
+        ring_.set_active(false);
+        ring_.flush();
+        transport_dirty_.store(true, std::memory_order_release);
+        handler_->setPause(true);
         if (resolve || context_uri_ != uri) {
             set_status(SPOTIFY_STATUS_CONNECTING, "Loading Spotify context");
             std::vector<std::string> tracks;
@@ -817,17 +944,24 @@ private:
             set_favorite(command.uri, command.arg != 0);
             break;
         case CommandType::active:
-            if (handler_) handler_->setPause(command.arg == 0 || desired_paused_.load(std::memory_order_acquire));
             break;
         case CommandType::pause:
-            if (handler_) handler_->setPause(command.arg != 0 || !ring_.active());
-            set_playing(!context_uri_.empty(), command.arg != 0);
             break;
         case CommandType::next:
-            if (handler_) handler_->nextSong();
+            if (handler_) {
+                handler_->nextSong();
+                ring_.flush();
+                transport_applied_ = false;
+                apply_transport_state();
+            }
             break;
         case CommandType::previous:
-            if (handler_) handler_->previousSong();
+            if (handler_) {
+                handler_->previousSong();
+                ring_.flush();
+                transport_applied_ = false;
+                apply_transport_state();
+            }
             break;
         case CommandType::shuffle:
             if (shuffle_ != (command.arg != 0)) load_context(context_uri_, command.arg != 0, false);
@@ -835,10 +969,24 @@ private:
         }
     }
 
-    void run() {
+    void run() noexcept {
+        try {
+            run_loop();
+        } catch (const std::bad_alloc &) {
+            running_.store(false, std::memory_order_release);
+            set_failure_status("Spotify provider stopped after an allocation failure");
+        } catch (...) {
+            running_.store(false, std::memory_order_release);
+            set_failure_status("Spotify provider stopped after an internal error");
+        }
+        running_.store(false, std::memory_order_release);
+        try { reset_session(); } catch (...) {}
+        pairing_.reset();
+    }
+
+    void run_loop() {
         if (!ensure_storage()) {
             set_status(SPOTIFY_STATUS_ERROR, "Private Spotify storage could not be secured");
-            running_.store(false, std::memory_order_release);
             return;
         }
         load_favorites();
@@ -854,6 +1002,7 @@ private:
         while (running_.load(std::memory_order_acquire)) {
             Command command{};
             while (commands_.pop(command)) process(command);
+            apply_transport_state();
 
             const int remote_pause = remote_pause_event_.exchange(-1, std::memory_order_acq_rel);
             if (remote_pause == 0 && handler_ &&
@@ -876,6 +1025,17 @@ private:
             }
 
             if (ctx_ && handler_) {
+                const auto track_player = handler_->getTrackPlayer();
+                const auto track_queue = handler_->getTrackQueue();
+                if (ctx_->session->taskFailed() ||
+                    (track_player && track_player->taskFailed()) ||
+                    (track_queue && track_queue->taskFailed())) {
+                    set_connection_failure("Spotify playback worker stopped; reconnecting");
+                    reset_session();
+                    retry_at_ = Clock::now() + std::chrono::seconds(5);
+                    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                    continue;
+                }
                 try {
                     ctx_->session->handlePacket();
                     if (!ctx_->session->isConnected()) {
@@ -903,14 +1063,13 @@ private:
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
         }
-        reset_session();
-        pairing_.reset();
     }
 
     std::string data_dir_;
     spotify_provider_log_fn logger_ = nullptr;
     std::atomic<bool> running_{false};
     std::atomic<bool> desired_paused_{true};
+    std::atomic<bool> desired_active_{false};
     std::atomic<bool> desired_shuffle_{false};
     std::atomic<bool> credentials_available_{false};
     std::atomic<bool> depleted_{false};
@@ -935,6 +1094,10 @@ private:
     std::uint32_t shuffle_seed_ = 0;
     bool shuffle_ = false;
     bool refresh_pending_ = false;
+    bool transport_blocked_ = true;
+    bool transport_applied_ = false;
+    bool transport_should_play_ = false;
+    std::atomic<bool> transport_dirty_{true};
     Clock::time_point retry_at_{};
 };
 
@@ -950,9 +1113,15 @@ void provider_log(const char *message) {
 
 extern "C" {
 int spotify_provider_start(const char *data_dir, spotify_provider_log_fn logger) {
-    return gta6fm::spotify::g_provider.start(data_dir, logger);
+    try {
+        return gta6fm::spotify::g_provider.start(data_dir, logger);
+    } catch (...) {
+        return -1;
+    }
 }
-void spotify_provider_shutdown(void) { gta6fm::spotify::g_provider.shutdown(); }
+void spotify_provider_shutdown(void) {
+    try { gta6fm::spotify::g_provider.shutdown(); } catch (...) {}
+}
 void spotify_provider_menu_open(void) { gta6fm::spotify::g_provider.enqueue(gta6fm::spotify::CommandType::menu_open); }
 void spotify_provider_refresh(void) { gta6fm::spotify::g_provider.enqueue(gta6fm::spotify::CommandType::refresh); }
 void spotify_provider_retry_pairing(void) { gta6fm::spotify::g_provider.enqueue(gta6fm::spotify::CommandType::retry_pairing); }

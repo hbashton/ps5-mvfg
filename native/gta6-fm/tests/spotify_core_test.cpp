@@ -25,6 +25,30 @@ static void source_switch_discards_old_pcm() {
     for (auto sample : out) assert(sample == 22);
 }
 
+static void flush_discards_a_partially_consumed_block() {
+    PcmBlockRing ring;
+    ring.set_active(true);
+    std::array<std::int16_t, 16> old_pcm{};
+    old_pcm.fill(7);
+    assert(ring.push(old_pcm.data(), old_pcm.size() / 2));
+
+    std::array<std::int16_t, 4> prefix{};
+    assert(ring.pop(prefix.data(), prefix.size() / 2) == prefix.size() / 2);
+    for (auto sample : prefix) assert(sample == 7);
+
+    ring.set_active(false);
+    ring.flush();
+    assert(!ring.push(old_pcm.data(), old_pcm.size() / 2));
+    ring.set_active(true);
+
+    std::array<std::int16_t, 8> new_pcm{};
+    new_pcm.fill(19);
+    assert(ring.push(new_pcm.data(), new_pcm.size() / 2));
+    std::array<std::int16_t, 8> out{};
+    assert(ring.pop(out.data(), out.size() / 2) == out.size() / 2);
+    for (auto sample : out) assert(sample == 19);
+}
+
 static void ring_wraps_without_losing_order() {
     PcmBlockRing ring;
     ring.set_active(true);
@@ -94,6 +118,7 @@ static void premium_policy_never_selects_free_fallbacks() {
 
 int main() {
     source_switch_discards_old_pcm();
+    flush_discards_a_partially_consumed_block();
     ring_wraps_without_losing_order();
     ring_accepts_unaligned_decoder_output();
     pause_sources_remain_independent();

@@ -743,12 +743,20 @@ static void reload_playlist(int cat) {
     case 6: {
         spotify_provider_snapshot ss = {};
         spotify_provider_get_snapshot(&ss);
-        for (uint32_t i = 0; i < ss.favorite_count && g_nt < MAXT; i++)
-            if (ss.favorites[i].uri[0]) g_tracks[g_nt++] = strdup(ss.favorites[i].uri);
+        for (uint32_t i = 0; i < ss.favorite_count && g_nt < MAXT; i++) {
+            if (!ss.favorites[i].uri[0]) continue;
+            char *track = strdup(ss.favorites[i].uri);
+            if (!track) { L("spotify: out of memory copying favorite URI"); break; }
+            g_tracks[g_nt++] = track;
+        }
         if (g_fm_picker_pending_spotify[0] && g_nt < MAXT) {
             int found = 0;
             for (int i = 0; i < g_nt; i++) if (!strcmp(g_tracks[i], g_fm_picker_pending_spotify)) found = 1;
-            if (!found) g_tracks[g_nt++] = strdup(g_fm_picker_pending_spotify);
+            if (!found) {
+                char *track = strdup(g_fm_picker_pending_spotify);
+                if (!track) L("spotify: out of memory copying selected URI");
+                else g_tracks[g_nt++] = track;
+            }
         }
     } break;
     }

@@ -1,6 +1,8 @@
 #ifndef BELL_TASK_H
 #define BELL_TASK_H
 
+#include <atomic>
+#include <new>
 #include <string>
 
 #ifdef ESP_PLATFORM
@@ -39,17 +41,42 @@ class Task {
   }
   virtual ~Task() = default;
 
+  bool taskFailed() const noexcept {
+    return failed.load(std::memory_order_acquire);
+  }
+
   bool startTask() {
 #ifdef ESP_PLATFORM
     if (runOnPSRAM) {
-      resources = new TaskResources_t;
+      resources = new (std::nothrow) TaskResources_t{};
+      if (!resources) {
+        failed.store(true, std::memory_order_release);
+        return false;
+      }
       resources->xStack = (StackType_t*)heap_caps_malloc(
           this->stackSize, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);        
       resources->xTaskBuffer = (StaticTask_t*)heap_caps_malloc(
           sizeof(StaticTask_t), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
-      return (xTaskCreateStaticPinnedToCore(
-                  taskEntryFuncPSRAM, this->TASK.c_str(), this->stackSize, this,
-                  this->priority, resources->xStack, resources->xTaskBuffer, this->core) != NULL);
+      if (!resources->xStack || !resources->xTaskBuffer) {
+        if (resources->xStack) heap_caps_free(resources->xStack);
+        if (resources->xTaskBuffer) heap_caps_free(resources->xTaskBuffer);
+        delete resources;
+        resources = NULL;
+        failed.store(true, std::memory_order_release);
+        return false;
+      }
+      if (xTaskCreateStaticPinnedToCore(
+              taskEntryFuncPSRAM, this->TASK.c_str(), this->stackSize, this,
+              this->priority, resources->xStack, resources->xTaskBuffer,
+              this->core) == NULL) {
+        heap_caps_free(resources->xStack);
+        heap_caps_free(resources->xTaskBuffer);
+        delete resources;
+        resources = NULL;
+        failed.store(true, std::memory_order_release);
+        return false;
+      }
+      return true;
     } else {
       printf("task on internal %s", this->TASK.c_str());
       esp_pthread_cfg_t cfg = esp_pthread_get_default_config();
@@ -64,7 +91,9 @@ class Task {
 #if _WIN32
     thread = CreateThread(NULL, stackSize,
                           (LPTHREAD_START_ROUTINE)taskEntryFunc, this, 0, NULL);
-    return thread != NULL;
+    if (thread != NULL) return true;
+    failed.store(true, std::memory_order_release);
+    return false;
 #else
     pthread_attr_t attr;
     pthread_attr_init(&attr);
@@ -81,6 +110,7 @@ class Task {
         pthread_detach(thread);
         return true;
     }
+    failed.store(true, std::memory_order_release);
     return false;
 #endif
   }
@@ -89,6 +119,18 @@ class Task {
   virtual void runTask() = 0;
 
  private:
+  void runTaskSafely() noexcept {
+    try {
+      runTask();
+    } catch (...) {
+      // Detached service tasks must not let allocation or parser exceptions
+      // escape into pthread/FreeRTOS entry points and terminate the process.
+      failed.store(true, std::memory_order_release);
+    }
+  }
+
+  std::atomic<bool> failed{false};
+
 #if _WIN32
   HANDLE thread;
 #else
@@ -104,7 +146,7 @@ class Task {
   static void taskEntryFuncPSRAM(void* This) {
     Task* self = (Task*)This;
     TaskResources_t* resources = self->resources;
-    self->runTask();
+    self->runTaskSafely();
 
     // TCB are cleanup in IDLE task, so give it some time
     TimerHandle_t timer =
@@ -123,7 +165,7 @@ class Task {
 #endif
 
   static void* taskEntryFunc(void* This) {
-    ((Task*)This)->runTask();
+    ((Task*)This)->runTaskSafely();
     return NULL;
   }
 };

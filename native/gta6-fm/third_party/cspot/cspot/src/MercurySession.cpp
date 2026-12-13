@@ -153,6 +153,10 @@ void MercurySession::handlePacket() {
 
   switch (static_cast<RequestType>(packet.command)) {
     case RequestType::COUNTRY_CODE_RESPONSE: {
+      if (packet.data.size() < 2) {
+        CSPOT_LOG(error, "Country code response is shorter than two bytes");
+        break;
+      }
       this->countryCode = std::string();
       this->countryCode.resize(2);
       memcpy(this->countryCode.data(), packet.data.data(), 2);
@@ -164,6 +168,10 @@ void MercurySession::handlePacket() {
       // this->lastRequestTimestamp = -1;
 
       // First four bytes mark the sequence id
+      if (packet.data.size() < sizeof(uint32_t)) {
+        CSPOT_LOG(error, "Audio key response is shorter than its sequence id");
+        break;
+      }
       auto seqId = ntohl(extract<uint32_t>(packet.data, 0));
 
       if (this->audioKeyCallbacks.count(seqId) > 0) {

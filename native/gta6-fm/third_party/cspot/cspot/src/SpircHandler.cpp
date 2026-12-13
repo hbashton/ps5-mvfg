@@ -87,6 +87,19 @@ bool SpircHandler::loadContext(const std::string& contextUri,
   if (index >= trackUris.size()) {
     return false;
   }
+
+  std::lock_guard<std::mutex> frameLock(playbackState->frameMutex);
+
+  auto& state = playbackState->innerFrame.state;
+  char* newContextUri = static_cast<char*>(
+      realloc(state.context_uri, contextUri.size() + 1));
+  if (newContextUri == nullptr) {
+    CSPOT_LOG(error, "Failed to allocate context URI");
+    return false;
+  }
+  state.context_uri = newContextUri;
+  memcpy(state.context_uri, contextUri.c_str(), contextUri.size() + 1);
+
   this->trackPlayer->start();
 
   // The same state a Load frame leaves behind (see handleFrame).
@@ -100,10 +113,6 @@ bool SpircHandler::loadContext(const std::string& contextUri,
     track.decodeURI();
     playbackState->remoteTracks.push_back(track);
   }
-  auto& state = playbackState->innerFrame.state;
-  state.context_uri =
-      (char*)realloc(state.context_uri, contextUri.size() + 1);
-  strcpy(state.context_uri, contextUri.c_str());
   state.has_playing_track_index = true;
   state.playing_track_index = index;
   state.has_shuffle = true;
@@ -206,6 +215,8 @@ void SpircHandler::disconnect() {
 }
 
 void SpircHandler::handleFrame(std::vector<uint8_t>& data) {
+  std::lock_guard<std::mutex> frameLock(playbackState->frameMutex);
+
   // Decode received spirc frame
   playbackState->decodeRemoteFrame(data);
 

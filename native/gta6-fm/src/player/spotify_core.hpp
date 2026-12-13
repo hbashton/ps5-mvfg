@@ -75,27 +75,18 @@ public:
         return copied;
     }
 
-    /* Called by the sole consumer before changing sources. A callback already
-       in flight may publish its old block afterward; generation tags discard it. */
+    /* Source control may run outside the audio consumer. Only update atomics
+       here; pop() owns tail_ and consumer_offset_ and discards stale blocks. */
     void set_active(bool active) noexcept {
         const bool old = active_.exchange(active, std::memory_order_acq_rel);
         if (old == active)
             return;
         generation_.fetch_add(1u, std::memory_order_acq_rel);
-        if (!active) {
-            const std::uint32_t head = head_.load(std::memory_order_acquire);
-            tail_.store(head, std::memory_order_release);
-            consumer_offset_ = 0;
-        }
     }
 
-    /* Consumer-side flush: source changes and pause transitions run on the
-       radio worker, which owns tail_ and consumer_offset_. */
+    /* Generation-based flush does not touch consumer-owned indices. */
     void flush() noexcept {
         generation_.fetch_add(1u, std::memory_order_acq_rel);
-        const std::uint32_t head = head_.load(std::memory_order_acquire);
-        tail_.store(head, std::memory_order_release);
-        consumer_offset_ = 0;
     }
 
     /* Producer-side invalidation for CSpot seek/track-flush events. It never

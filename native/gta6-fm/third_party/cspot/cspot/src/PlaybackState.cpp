@@ -114,10 +114,21 @@ void PlaybackState::setPlaybackState(const PlaybackState::State state) {
 }
 
 void PlaybackState::syncWithRemote() {
-  innerFrame.state.context_uri = (char*)realloc(
-      innerFrame.state.context_uri, strlen(remoteFrame.state.context_uri) + 1);
+  const char* remoteContextUri = remoteFrame.state.context_uri;
+  if (remoteContextUri == nullptr) {
+    CSPOT_LOG(error, "Remote playback frame has no context URI");
+    return;
+  }
 
-  strcpy(innerFrame.state.context_uri, remoteFrame.state.context_uri);
+  const size_t contextUriLength = strlen(remoteContextUri);
+  char* newContextUri = static_cast<char*>(
+      realloc(innerFrame.state.context_uri, contextUriLength + 1));
+  if (newContextUri == nullptr) {
+    CSPOT_LOG(error, "Failed to allocate remote context URI");
+    return;
+  }
+  innerFrame.state.context_uri = newContextUri;
+  memcpy(innerFrame.state.context_uri, remoteContextUri, contextUriLength + 1);
 
   innerFrame.state.has_playing_track_index = true;
   innerFrame.state.playing_track_index = remoteFrame.state.playing_track_index;

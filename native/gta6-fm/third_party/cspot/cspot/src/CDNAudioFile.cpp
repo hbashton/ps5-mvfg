@@ -1,5 +1,6 @@
 #include "CDNAudioFile.h"
 
+#include <algorithm>
 #include <string.h>          // for memcpy
 #include <functional>        // for __base
 #include <initializer_list>  // for initializer_list
@@ -48,24 +49,36 @@ void CDNAudioFile::openStream() {
       this->cdnUrl,
       {bell::HTTPClient::RangeHeader::range(0, OPUS_HEADER_SIZE - 1)});
 
-  this->httpConnection->stream().read((char*)header.data(), OPUS_HEADER_SIZE);
-  this->totalFileSize =
-      this->httpConnection->totalLength() - SPOTIFY_OPUS_HEADER;
+  if (!this->httpConnection)
+    throw std::runtime_error("Failed to open Spotify audio stream");
+  const size_t totalLength = this->httpConnection->totalLength();
+  if (totalLength < static_cast<size_t>(SPOTIFY_OPUS_HEADER))
+    throw std::runtime_error("Spotify audio stream is shorter than its header");
+  this->totalFileSize = totalLength - SPOTIFY_OPUS_HEADER;
+
+  const size_t headerBytes = std::min<size_t>(header.size(), totalLength);
+  this->httpConnection->stream().read((char*)header.data(), headerBytes);
+  if (this->httpConnection->stream().gcount() !=
+      static_cast<std::streamsize>(headerBytes))
+    throw std::runtime_error("Short read of Spotify audio header");
 
   this->decrypt(header.data(), OPUS_HEADER_SIZE, 0);
 
   // Location must be dividable by 16
-  size_t footerStartLocation =
-      (this->totalFileSize - OPUS_FOOTER_PREFFERED + SPOTIFY_OPUS_HEADER) -
-      (this->totalFileSize - OPUS_FOOTER_PREFFERED + SPOTIFY_OPUS_HEADER) % 16;
+  const size_t footerStartLocation =
+      (totalLength > static_cast<size_t>(OPUS_FOOTER_PREFFERED)
+           ? totalLength - static_cast<size_t>(OPUS_FOOTER_PREFFERED)
+           : 0) & ~static_cast<size_t>(15);
 
-  this->footer = std::vector<uint8_t>(
-      this->totalFileSize - footerStartLocation + SPOTIFY_OPUS_HEADER);
+  this->footer = std::vector<uint8_t>(totalLength - footerStartLocation);
   this->httpConnection->get(
       cdnUrl, {bell::HTTPClient::RangeHeader::last(footer.size())});
 
   this->httpConnection->stream().read((char*)footer.data(),
                                       this->footer.size());
+  if (this->httpConnection->stream().gcount() !=
+      static_cast<std::streamsize>(this->footer.size()))
+    throw std::runtime_error("Short read of Spotify audio footer");
 
   this->decrypt(footer.data(), footer.size(), footerStartLocation);
   CSPOT_LOG(info, "Header and footer bytes received");
@@ -75,12 +88,11 @@ void CDNAudioFile::openStream() {
 }
 
 size_t CDNAudioFile::readBytes(uint8_t* dst, size_t bytes) {
+  if (!dst || !bytes || position >= totalFileSize ||
+      bytes >= totalFileSize - position)
+    return 0;
   size_t offsetPosition = position + SPOTIFY_OPUS_HEADER;
   size_t actualFileSize = this->totalFileSize + SPOTIFY_OPUS_HEADER;
-
-  if (position + bytes >= this->totalFileSize) {
-    return 0;
-  }
 
   // // Opus tries to read header, use prefetched data
   if (offsetPosition < OPUS_HEADER_SIZE &&
@@ -139,6 +151,9 @@ size_t CDNAudioFile::readBytes(uint8_t* dst, size_t bytes) {
           {bell::HTTPClient::RangeHeader::range(
               requestPosition, requestPosition + HTTP_BUFFER_SIZE - 1)});
       readCapacity = this->httpConnection->contentLength();
+
+      if (!readCapacity || readCapacity > this->httpBuffer.size())
+        throw std::runtime_error("Spotify audio range exceeds its bounded buffer");
 
       this->httpConnection->stream().read((char*)this->httpBuffer.data(),
                                           readCapacity);

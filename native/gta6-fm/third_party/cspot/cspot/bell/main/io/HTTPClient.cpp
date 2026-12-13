@@ -12,6 +12,10 @@
 
 using namespace bell;
 
+namespace {
+constexpr size_t kMaxBufferedResponse = 8 * 1024 * 1024;
+}
+
 void HTTPClient::Response::connect(const std::string& url) {
   urlParser = bell::URLParser::parse(url);
 
@@ -177,8 +181,18 @@ void HTTPClient::Response::readResponseHeaders() {
 
   std::string contentLengthValue = std::string(header("content-length"));
   if (contentLengthValue.size() > 0) {
+    size_t parsedChars = 0;
+    unsigned long long parsedLength = 0;
+    try {
+      parsedLength = std::stoull(contentLengthValue, &parsedChars);
+    } catch (...) {
+      throw std::runtime_error("Invalid HTTP content length");
+    }
+    if (parsedChars != contentLengthValue.size() ||
+        parsedLength > kMaxBufferedResponse)
+      throw std::runtime_error("HTTP body exceeds the bounded response size");
     this->hasContentSize = true;
-    this->contentSize = std::stoi(contentLengthValue);
+    this->contentSize = static_cast<size_t>(parsedLength);
   }
 }
 
@@ -223,8 +237,14 @@ size_t HTTPClient::Response::totalLength() {
 
 void HTTPClient::Response::readRawBody() {
   if (contentSize > 0 && rawBody.size() == 0) {
+    if (contentSize > kMaxBufferedResponse)
+      throw std::runtime_error("HTTP body exceeds the bounded response size");
     rawBody = std::vector<uint8_t>(contentSize);
     socketStream.read((char*)rawBody.data(), contentSize);
+    if (socketStream.gcount() != static_cast<std::streamsize>(contentSize)) {
+      rawBody.clear();
+      throw std::runtime_error("Short read of HTTP body");
+    }
   }
 }
 

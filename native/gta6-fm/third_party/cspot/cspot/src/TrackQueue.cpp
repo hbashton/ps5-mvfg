@@ -26,8 +26,11 @@
 using namespace cspot;
 namespace TrackDataUtils {
 bool countryListContains(char* countryList, const char* country) {
-  uint16_t countryList_length = strlen(countryList);
-  for (int x = 0; x < countryList_length; x += 2) {
+  if (!countryList || !country) return false;
+  const size_t countryLength = strlen(country);
+  if (countryLength < 2) return false;
+  const size_t countryList_length = strlen(countryList);
+  for (int x = 0; x + 1 < countryList_length; x += 2) {
     if (countryList[x] == country[0] && countryList[x + 1] == country[1]) {
       return true;
     }

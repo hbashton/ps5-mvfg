@@ -2,6 +2,7 @@
 
 #include <stdint.h>  // for uint8_t, uint32_t
 #include <memory>    // for shared_ptr
+#include <mutex>     // for mutex
 #include <string>    // for string
 #include <vector>    // for vector
 
@@ -25,6 +26,8 @@ class PlaybackState {
       std::vector<std::string> stringsValue = std::vector<std::string>());
 
  public:
+  // Serializes local Load operations against remote Load/Replace frames.
+  std::mutex frameMutex;
   Frame innerFrame;
   Frame remoteFrame;
 

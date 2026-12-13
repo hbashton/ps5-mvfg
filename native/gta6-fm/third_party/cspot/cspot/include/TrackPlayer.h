@@ -59,6 +59,7 @@ class TrackPlayer : bell::Task {
 
   void stop();
   void start();
+  bool taskFailed() const noexcept { return bell::Task::taskFailed(); }
 
  private:
   std::shared_ptr<cspot::Context> ctx;
