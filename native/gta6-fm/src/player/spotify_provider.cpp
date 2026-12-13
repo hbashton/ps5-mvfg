@@ -687,24 +687,45 @@ private:
         set_status(SPOTIFY_STATUS_CONNECTING, "Connecting to Spotify");
         std::shared_ptr<cspot::Context> context;
         std::shared_ptr<cspot::SpircHandler> handler;
+        const char *stage = "create Connect context";
+        log("Spotify diagnostic: pairing login accepted; attaching Connect session");
         try {
+            log("Spotify diagnostic: creating Connect context");
             context = cspot::Context::createFromBlob(blob);
+            log("Spotify diagnostic: Connect context created");
             context->config.clientId = kClientId;
             context->config.volume = 65535;
             context->config.audioFormat = AudioFormat::AudioFormat_OGG_VORBIS_320;
+
+            stage = "connect to Spotify access point";
+            log("Spotify diagnostic: connecting to Spotify access point");
             context->session->connectWithRandomAp();
+
+            stage = "authenticate Connect session";
+            log("Spotify diagnostic: authenticating Connect session");
             context->config.authData = context->session->authenticate(blob);
             if (context->config.authData.empty()) {
+                log("Spotify diagnostic: Spotify rejected the paired login");
                 context->session->disconnect();
                 reauthorize("Spotify rejected the saved login; pair this PS5 again");
                 return;
             }
+
+            stage = "start Connect session worker";
+            log("Spotify diagnostic: starting Connect session worker");
             if (!context->session->start())
                 throw std::runtime_error("Could not start Spotify session worker");
+            log("Spotify diagnostic: Connect session worker started");
+
+            stage = "save refreshed credentials";
             const std::string saved = context->getCredentialsJson();
             if (!save_login(saved)) log("Could not save refreshed Spotify credentials");
 
+            stage = "construct Connect playback handler";
+            log("Spotify diagnostic: constructing Connect playback handler");
             handler = std::make_shared<cspot::SpircHandler>(context);
+            log("Spotify diagnostic: Connect playback handler constructed");
+            stage = "register Spotify audio callback";
             handler->getTrackPlayer()->setDataCallback(
                 [this](std::uint8_t *data, std::size_t bytes,
                        std::string_view identifier) -> std::size_t {
@@ -741,33 +762,58 @@ private:
                     }
                     return bytes;
                 });
+            stage = "register Connect event callback";
             handler->setEventHandler([this](std::unique_ptr<cspot::SpircHandler::Event> event) {
                 if (!event) return;
                 using Type = cspot::SpircHandler::EventType;
                 switch (event->eventType) {
                 case Type::PLAY_PAUSE: {
+                    log("Spotify diagnostic: Connect play/pause event received");
                     const bool remote_paused = std::get<bool>(event->data);
                     remote_pause_event_.store(remote_paused ? 1 : 0, std::memory_order_release);
                     set_playing(true, desired_paused_.load(std::memory_order_acquire) || remote_paused);
                     break;
                 }
+                case Type::VOLUME:
+                    log("Spotify diagnostic: Connect volume event received");
+                    break;
                 case Type::TRACK_INFO:
+                    log("Spotify diagnostic: Connect track-info event received");
                     set_track_event(std::get<cspot::TrackInfo>(event->data));
                     break;
-                case Type::FLUSH:
                 case Type::DISC:
+                    log("Spotify diagnostic: Connect disconnect event received");
                     ring_.invalidate();
                     invalidate_audio();
-                    if (event->eventType == Type::DISC)
-                        set_connection_failure("Spotify disconnected; reconnecting");
+                    set_connection_failure("Spotify disconnected; reconnecting");
+                    break;
+                case Type::FLUSH:
+                    log("Spotify diagnostic: Connect queue-flush event received");
+                    ring_.invalidate();
+                    invalidate_audio();
+                    break;
+                case Type::NEXT:
+                    log("Spotify diagnostic: Connect next event received");
+                    break;
+                case Type::PREV:
+                    log("Spotify diagnostic: Connect previous event received");
+                    break;
+                case Type::SEEK:
+                    log("Spotify diagnostic: Connect seek event received");
+                    break;
+                case Type::PLAYBACK_START:
+                    log("Spotify diagnostic: Connect playback-start event received");
                     break;
                 case Type::DEPLETED:
+                    log("Spotify diagnostic: Connect queue-depleted event received");
                     depleted_.store(true, std::memory_order_release);
                     break;
                 default:
                     break;
                 }
             });
+
+            stage = "publish attached Connect session";
             handler->setPause(true);
             ctx_ = std::move(context);
             handler_ = std::move(handler);
@@ -775,6 +821,7 @@ private:
             pairing_.reset();
             retry_at_ = Clock::time_point{};
             set_status(SPOTIFY_STATUS_READY, "Connected to Spotify");
+            log("Spotify diagnostic: Connect session attached; waiting for phone playback");
             set_playing(!context_uri_.empty(), desired_paused_.load(std::memory_order_acquire));
             if (refresh_pending_) {
                 refresh_pending_ = false;
@@ -788,12 +835,20 @@ private:
                 start_resolved_order(shuffle_);
             }
         } catch (const std::exception &) {
+            char message[128];
+            std::snprintf(message, sizeof(message),
+                          "Spotify diagnostic: session setup threw during %s", stage);
+            log(message);
             if (handler) handler->disconnect();
             else if (context) context->session->disconnect();
             reset_session();
             set_connection_failure("Spotify is unreachable; retrying");
             retry_at_ = Clock::now() + std::chrono::seconds(5);
         } catch (...) {
+            char message[128];
+            std::snprintf(message, sizeof(message),
+                          "Spotify diagnostic: session setup failed during %s", stage);
+            log(message);
             if (handler) handler->disconnect();
             else if (context) context->session->disconnect();
             reset_session();
@@ -1026,6 +1081,7 @@ private:
     }
 
     void run() noexcept {
+        log("Spotify diagnostic build: session checkpoints enabled");
         try {
             run_loop();
         } catch (const std::bad_alloc &) {
