@@ -761,6 +761,7 @@ static void reload_playlist(int cat) {
     } break;
     }
     g_cur_cat = cat;
+    spotify_provider_set_active(g_cats[cat].type == 6);
     if (!g_nt) return;
     if (g_cats[cat].type != 6) qsort(g_tracks, g_nt, sizeof g_tracks[0], cmp);
     if (g_shuffle && g_cats[cat].type != 6) {
@@ -2409,12 +2410,21 @@ static int spotify_command(int command) {
  * worker consumes its bounded 44.1 kHz S16 ring, uses the existing resampler,
  * and remains the only writer to radio_svc's 48 kHz sink. */
 static int play_spotify(const char *uri) {
-    if (strcmp(g_spotify_loaded_uri, uri) != 0) {
-        if (spotify_provider_select_context(uri, g_shuffle) != 0) {
-            L("spotify: provider command queue is full; retrying selection");
-            return C_RELOAD;
+    if (uri && uri[0]) {
+        spotify_provider_snapshot current = {};
+        spotify_provider_get_snapshot(&current);
+        if (current.remote_context) g_spotify_loaded_uri[0] = 0;
+        if (strcmp(g_spotify_loaded_uri, uri) != 0) {
+            if (spotify_provider_select_context(uri, g_shuffle) != 0) {
+                L("spotify: provider command queue is full; retrying selection");
+                return C_RELOAD;
+            }
+            snprintf(g_spotify_loaded_uri, sizeof g_spotify_loaded_uri, "%s", uri);
+            g_spotify_audio_revision = 0;
+            pkt(8, NULL, 0);
         }
-        snprintf(g_spotify_loaded_uri, sizeof g_spotify_loaded_uri, "%s", uri);
+    } else if (g_spotify_loaded_uri[0]) {
+        g_spotify_loaded_uri[0] = 0;
         g_spotify_audio_revision = 0;
         pkt(8, NULL, 0);
     }
@@ -2462,6 +2472,11 @@ static int play_spotify(const char *uri) {
         if (!frames) {
             usleep(5000);
             continue;
+        }
+        static int first_sink_block;
+        if (!first_sink_block) {
+            L("spotify: first decoded PCM block reached GTA6-FM audio worker");
+            first_sink_block = 1;
         }
         rs_push(&rs, in, (long)frames, 2);
         for (int n; (n = rs_pull(&rs, outf + 2 * queued, PKT - queued)) > 0;) {
@@ -2688,6 +2703,17 @@ int main(void) {
     int i = resume_track > 0 ? resume_track - 1 : 0;
     for (;;) {
         if (g_nt <= 0) {
+            if (g_cur_cat >= 0 && g_cur_cat < g_ncat && g_cats[g_cur_cat].type == 6) {
+                apply_mode();
+                int spotify_cmd = play_spotify(NULL);
+                if (spotify_cmd == C_STOP) break;
+                if (spotify_cmd == C_RELOAD) {
+                    fm_apply_reload_request();
+                    i = 0;
+                    pkt(8, NULL, 0);
+                }
+                continue;
+            }
             g_title[0] = 0;
             g_auto_pause = 1;
             apply_pause();

@@ -72,7 +72,7 @@ void ensure_cspot_logger() noexcept {
 
 enum class CommandType : std::uint32_t {
     menu_open, refresh, retry_pairing, load_context, favorite, active,
-    pause, next, previous, shuffle, track_reached
+    pause, next, previous, shuffle, track_reached, remote_load
 };
 
 struct Command {
@@ -189,6 +189,8 @@ std::string leaf_name(const std::string &uri) {
 
 class Provider {
 public:
+    Provider() { state_.remote_context = 1; }
+
     ~Provider() { shutdown(); }
 
     void external_log(const char *message) { log(message); }
@@ -323,6 +325,11 @@ private:
         std::lock_guard<std::mutex> guard(state_lock_);
         state_.status = status;
         copy_text(state_.detail, sizeof(state_.detail), detail);
+    }
+
+    void set_remote_context(bool remote) {
+        std::lock_guard<std::mutex> guard(state_lock_);
+        state_.remote_context = remote ? 1u : 0u;
     }
 
     void set_failure_status(const char *detail) noexcept {
@@ -769,6 +776,8 @@ private:
                         current_track_size = identifier.size();
                     }
                     if (!ring_.push(data, bytes / 4)) return 0;
+                    if (!pcm_reported_.exchange(true, std::memory_order_acq_rel))
+                        log("Spotify diagnostic: first PCM block reached provider ring");
                     const bool needs_notify = valid_id &&
                         (notified_track_size != identifier.size() ||
                          std::memcmp(notified_track.data(), identifier.data(), identifier.size()) != 0);
@@ -785,12 +794,25 @@ private:
                 using Type = cspot::SpircHandler::EventType;
                 switch (event->eventType) {
                 case Type::PLAY_PAUSE: {
-                    log("Spotify diagnostic: Connect play/pause event received");
-                    const bool remote_paused = std::get<bool>(event->data);
-                    remote_pause_event_.store(remote_paused ? 1 : 0, std::memory_order_release);
-                    set_playing(true, desired_paused_.load(std::memory_order_acquire) || remote_paused);
+                    /* Also emitted by our game-state pause commands. Remote
+                       intent is reported separately below. */
                     break;
                 }
+                case Type::REMOTE_PLAY_PAUSE: {
+                    const bool remote_paused = std::get<bool>(event->data);
+                    log(remote_paused ? "Spotify diagnostic: phone paused Connect playback"
+                                      : "Spotify diagnostic: phone resumed Connect playback");
+                    remote_paused_.store(remote_paused, std::memory_order_release);
+                    transport_dirty_.store(true, std::memory_order_release);
+                    set_playing(remote_playback_started_.load(std::memory_order_acquire),
+                                desired_paused_.load(std::memory_order_acquire) || remote_paused);
+                    break;
+                }
+                case Type::REMOTE_LOAD:
+                    log("Spotify diagnostic: phone loaded a Connect playback queue");
+                    if (!enqueue(CommandType::remote_load))
+                        log("Spotify diagnostic: could not queue Connect playback handoff");
+                    break;
                 case Type::VOLUME:
                     log("Spotify diagnostic: Connect volume event received");
                     break;
@@ -820,6 +842,10 @@ private:
                     break;
                 case Type::PLAYBACK_START:
                     log("Spotify diagnostic: Connect playback-start event received");
+                    remote_playback_started_.store(true, std::memory_order_release);
+                    remote_paused_.store(false, std::memory_order_release);
+                    transport_dirty_.store(true, std::memory_order_release);
+                    set_playing(true, desired_paused_.load(std::memory_order_acquire));
                     break;
                 case Type::DEPLETED:
                     log("Spotify diagnostic: Connect queue-depleted event received");
@@ -887,6 +913,10 @@ private:
         transport_dirty_.store(true, std::memory_order_release);
         set_track("", "");
         set_playing(false, true);
+        remote_playback_started_.store(false, std::memory_order_release);
+        remote_paused_.store(true, std::memory_order_release);
+        system_forced_pause_ = false;
+        set_remote_context(remote_context_);
     }
 
     void begin_pairing() {
@@ -946,6 +976,8 @@ private:
         ring_.set_active(false);
         ring_.flush();
         transport_blocked_ = true;
+        remote_context_ = false;
+        set_remote_context(false);
         transport_applied_ = false;
         played_track_.store(false, std::memory_order_release);
         shuffle_ = shuffle;
@@ -977,6 +1009,41 @@ private:
         if (!handler_) {
             ring_.set_active(false);
             transport_applied_ = false;
+            return;
+        }
+        if (remote_context_) {
+            const bool source_active = running_.load(std::memory_order_acquire) &&
+                desired_active_.load(std::memory_order_acquire);
+            const bool should_output = connect_output_allowed(
+                source_active, desired_paused_.load(std::memory_order_acquire));
+            const bool dirty = transport_dirty_.exchange(false, std::memory_order_acq_rel);
+            if (!transport_applied_ || dirty || transport_should_play_ != should_output) {
+                if (should_output) {
+                    ring_.flush();
+                    ring_.set_active(true);
+                    const bool resume = connect_resume_allowed(
+                        true, system_forced_pause_,
+                        remote_paused_.load(std::memory_order_acquire));
+                    system_forced_pause_ = false;
+                    if (resume && remote_playback_started_.load(std::memory_order_acquire))
+                        handler_->setPause(false);
+                } else {
+                    ring_.set_active(false);
+                    ring_.flush();
+                    const bool system_block = !source_active ||
+                        desired_paused_.load(std::memory_order_acquire);
+                    if (system_block && remote_playback_started_.load(std::memory_order_acquire) &&
+                        !remote_paused_.load(std::memory_order_acquire)) {
+                        handler_->setPause(true);
+                        system_forced_pause_ = true;
+                    }
+                }
+                transport_should_play_ = should_output;
+                transport_applied_ = true;
+            }
+            const bool phone_paused = remote_paused_.load(std::memory_order_acquire);
+            set_playing(remote_playback_started_.load(std::memory_order_acquire),
+                        !should_output || phone_paused);
             return;
         }
         const bool should_play = !context_uri_.empty() &&
@@ -1094,6 +1161,22 @@ private:
         case CommandType::track_reached:
             if (handler_) handler_->notifyAudioReachedPlayback(command.uri);
             break;
+        case CommandType::remote_load:
+            remote_context_ = true;
+            context_uri_.clear();
+            context_tracks_.clear();
+            playback_order_.clear();
+            append_at_ = 0;
+            transport_blocked_ = false;
+            transport_applied_ = false;
+            system_forced_pause_ = false;
+            ring_.flush();
+            invalidate_audio();
+            set_track("", "");
+            set_playing(false, true);
+            set_remote_context(true);
+            transport_dirty_.store(true, std::memory_order_release);
+            break;
         }
     }
 
@@ -1119,6 +1202,7 @@ private:
             set_status(SPOTIFY_STATUS_ERROR, "Private Spotify storage could not be secured");
             return;
         }
+        set_remote_context(remote_context_);
         load_favorites();
         active_blob_ = read_saved_login();
         credentials_available_.store(active_blob_ != nullptr, std::memory_order_release);
@@ -1136,11 +1220,6 @@ private:
                     process(command);
             }
             apply_transport_state();
-
-            const int remote_pause = remote_pause_event_.exchange(-1, std::memory_order_acq_rel);
-            if (remote_pause == 0 && handler_ &&
-                (desired_paused_.load(std::memory_order_acquire) || !ring_.active()))
-                handler_->setPause(true);
 
             if (pairing_) {
                 std::string error;
@@ -1208,7 +1287,9 @@ private:
     std::atomic<bool> credentials_available_{false};
     std::atomic<bool> depleted_{false};
     std::atomic<bool> played_track_{false};
-    std::atomic<int> remote_pause_event_{-1};
+    std::atomic<bool> remote_playback_started_{false};
+    std::atomic<bool> remote_paused_{true};
+    std::atomic<bool> pcm_reported_{false};
     CommandRing commands_;
     PcmBlockRing ring_;
     std::thread worker_;
@@ -1232,6 +1313,8 @@ private:
     bool transport_blocked_ = true;
     bool transport_applied_ = false;
     bool transport_should_play_ = false;
+    bool remote_context_ = true;
+    bool system_forced_pause_ = false;
     std::atomic<bool> transport_dirty_{true};
     Clock::time_point retry_at_{};
 };

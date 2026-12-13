@@ -30,7 +30,9 @@ class SpircHandler {
     SEEK,
     DEPLETED,
     FLUSH,
-    PLAYBACK_START
+    PLAYBACK_START,
+    REMOTE_PLAY_PAUSE,
+    REMOTE_LOAD
   };
 
   typedef std::variant<TrackInfo, int, bool> EventData;

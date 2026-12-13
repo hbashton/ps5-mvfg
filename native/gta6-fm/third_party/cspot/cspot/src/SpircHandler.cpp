@@ -263,9 +263,11 @@ void SpircHandler::handleFrame(std::vector<uint8_t>& data) {
       break;
     case MessageType_kMessageTypePause:
       setPause(true);
+      sendEvent(EventType::REMOTE_PLAY_PAUSE, true);
       break;
     case MessageType_kMessageTypePlay:
       setPause(false);
+      sendEvent(EventType::REMOTE_PLAY_PAUSE, false);
       break;
     case MessageType_kMessageTypeNext:
       if (nextSong()) {
@@ -302,6 +304,7 @@ void SpircHandler::handleFrame(std::vector<uint8_t>& data) {
 
       // Stop the current track, if any
       trackPlayer->resetState();
+      sendEvent(EventType::REMOTE_LOAD);
       break;
     }
     case MessageType_kMessageTypeReplace: {

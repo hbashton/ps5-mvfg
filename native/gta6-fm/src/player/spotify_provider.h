@@ -41,6 +41,7 @@ typedef struct spotify_provider_snapshot {
     uint32_t playing;
     uint32_t paused;
     uint32_t shuffle;
+    uint32_t remote_context;
     uint32_t lists_revision;
     uint32_t audio_revision;
     char detail[SPOTIFY_TEXT_BYTES];

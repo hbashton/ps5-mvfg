@@ -126,6 +126,17 @@ private:
     bool paused_ = true;
 };
 
+inline constexpr bool connect_output_allowed(bool source_active,
+                                              bool game_paused) noexcept {
+    return source_active && !game_paused;
+}
+
+inline constexpr bool connect_resume_allowed(bool output_allowed,
+                                              bool system_forced_pause,
+                                              bool phone_paused) noexcept {
+    return output_allowed && system_forced_pause && !phone_paused;
+}
+
 enum class LinkState : std::uint8_t { Pairing, Connecting, Ready, Disconnected, Reauthorize };
 
 inline bool token_expired(std::uint64_t now_ms, std::uint64_t expires_ms) noexcept {

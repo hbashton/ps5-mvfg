@@ -87,6 +87,15 @@ static void pause_sources_remain_independent() {
     assert(!pause.paused());
 }
 
+static void connect_audio_route_and_pause_state() {
+    assert(connect_output_allowed(true, false));
+    assert(!connect_output_allowed(false, false));
+    assert(!connect_output_allowed(true, true));
+    assert(connect_resume_allowed(true, true, false));
+    assert(!connect_resume_allowed(true, true, true));
+    assert(!connect_resume_allowed(false, true, false));
+}
+
 static void shuffle_is_a_permutation_and_reshuffles() {
     const auto first = make_order(256, true, 17);
     const auto again = make_order(256, true, 17);
@@ -122,6 +131,7 @@ int main() {
     ring_wraps_without_losing_order();
     ring_accepts_unaligned_decoder_output();
     pause_sources_remain_independent();
+    connect_audio_route_and_pause_state();
     shuffle_is_a_permutation_and_reshuffles();
     expiry_and_disconnect_states_are_explicit();
     premium_policy_never_selects_free_fallbacks();
