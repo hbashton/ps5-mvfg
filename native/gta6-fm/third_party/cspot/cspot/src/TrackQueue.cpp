@@ -769,8 +769,8 @@ bool TrackQueue::updateTracks(uint32_t requestedPosition, bool initial) {
   currentTracks = playbackState->remoteTracks;
   const uint32_t requestedIndex =
       playbackState->innerFrame.state.playing_track_index;
-  if (requestedIndex > static_cast<uint32_t>(INT16_MAX) ||
-      (!currentTracks.empty() && requestedIndex >= currentTracks.size())) {
+  if (!gta6fm::spotify::connect_queue_index_valid(currentTracks.size(),
+                                                  requestedIndex)) {
     currentTracks.clear();
     currentTracksIndex = -1;
     preloadedTracks.clear();

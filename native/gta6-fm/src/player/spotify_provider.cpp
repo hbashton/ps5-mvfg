@@ -41,6 +41,7 @@
 #include "service/home.hpp"
 
 namespace gta6fm::spotify {
+void provider_log(const char *message);
 namespace {
 
 using Clock = std::chrono::steady_clock;
@@ -54,20 +55,33 @@ constexpr std::size_t kMaxHttpBody = 8 * 1024 * 1024;
 constexpr const char *kClientId = "65b708073fc0480ea92a077233ca87bd";
 constexpr const char *kSpclient = "https://spclient.wg.spotify.com/";
 
-class SilentCSpotLogger final : public bell::AbstractLogger {
+std::atomic<unsigned> g_cspot_error_reports{0};
+
+class RedactedCSpotLogger final : public bell::AbstractLogger {
 public:
     void debug(std::string, int, std::string, const char *, ...) override {}
-    void error(std::string, int, std::string, const char *, ...) override {}
+    void error(std::string filename, int line, std::string, const char *, ...) override {
+        if (g_cspot_error_reports.fetch_add(1, std::memory_order_relaxed) >= 12) return;
+        const char *component = "CSpot";
+        if (filename.find("TrackQueue.cpp") != std::string::npos) component = "TrackQueue";
+        else if (filename.find("TrackPlayer.cpp") != std::string::npos) component = "TrackPlayer";
+        else if (filename.find("CDNAudioFile.cpp") != std::string::npos) component = "CDN audio";
+        else if (filename.find("SpircHandler.cpp") != std::string::npos) component = "Connect handler";
+        char message[128];
+        std::snprintf(message, sizeof(message),
+                      "Spotify diagnostic: redacted CSpot error in %s at line %d",
+                      component, line);
+        provider_log(message);
+    }
     void info(std::string, int, std::string, const char *, ...) override {}
 };
 
-SilentCSpotLogger g_silent_cspot_logger;
+RedactedCSpotLogger g_redacted_cspot_logger;
 
 void ensure_cspot_logger() noexcept {
-    /* CSpot's logging macro calls its process-global logger unconditionally.
-       GTA6-FM does not expose CSpot log output: that output can include
-       private playback/session details, so install a silent logger first. */
-    bell::bellGlobalLogger = &g_silent_cspot_logger;
+    /* Never forward CSpot format strings or arguments: some contain tokens,
+       URLs, track IDs, or account data. Errors are reduced to source + line. */
+    bell::bellGlobalLogger = &g_redacted_cspot_logger;
 }
 
 enum class CommandType : std::uint32_t {
@@ -808,11 +822,30 @@ private:
                                 desired_paused_.load(std::memory_order_acquire) || remote_paused);
                     break;
                 }
-                case Type::REMOTE_LOAD:
-                    log("Spotify diagnostic: phone loaded a Connect playback queue");
-                    if (!enqueue(CommandType::remote_load))
+                case Type::REMOTE_LOAD: {
+                    const int remote_count = std::get<int>(event->data);
+                    remote_context_active_.store(true, std::memory_order_release);
+                    remote_playback_started_.store(false, std::memory_order_release);
+                    remote_paused_.store(false, std::memory_order_release);
+                    transport_dirty_.store(true, std::memory_order_release);
+                    if (remote_count > 0) {
+                        char message[112];
+                        std::snprintf(message, sizeof(message),
+                            "Spotify diagnostic: phone queue accepted (%d tracks)", remote_count);
+                        log(message);
+                    } else if (remote_count == 0) {
+                        log("Spotify diagnostic: phone sent an empty Connect queue");
+                        set_status(SPOTIFY_STATUS_ERROR,
+                            "Spotify sent an empty phone playback queue");
+                    } else {
+                        log("Spotify diagnostic: phone queue rejected (invalid track index)");
+                        set_status(SPOTIFY_STATUS_ERROR,
+                            "Spotify phone queue had an invalid track index");
+                    }
+                    if (!enqueue(CommandType::remote_load, remote_count))
                         log("Spotify diagnostic: could not queue Connect playback handoff");
                     break;
+                }
                 case Type::VOLUME:
                     log("Spotify diagnostic: Connect volume event received");
                     break;
@@ -845,11 +878,17 @@ private:
                     remote_playback_started_.store(true, std::memory_order_release);
                     remote_paused_.store(false, std::memory_order_release);
                     transport_dirty_.store(true, std::memory_order_release);
+                    set_status(SPOTIFY_STATUS_CONNECTING,
+                        "Spotify track loaded; waiting for decoded audio");
                     set_playing(true, desired_paused_.load(std::memory_order_acquire));
                     break;
                 case Type::DEPLETED:
                     log("Spotify diagnostic: Connect queue-depleted event received");
                     depleted_.store(true, std::memory_order_release);
+                    if (remote_context_active_.load(std::memory_order_acquire) &&
+                        !remote_playback_started_.load(std::memory_order_acquire))
+                        set_status(SPOTIFY_STATUS_ERROR,
+                            "Spotify could not load the phone's track; try another track");
                     break;
                 default:
                     break;
@@ -916,6 +955,7 @@ private:
         remote_playback_started_.store(false, std::memory_order_release);
         remote_paused_.store(true, std::memory_order_release);
         system_forced_pause_ = false;
+        remote_context_active_.store(remote_context_, std::memory_order_release);
         set_remote_context(remote_context_);
     }
 
@@ -977,6 +1017,7 @@ private:
         ring_.flush();
         transport_blocked_ = true;
         remote_context_ = false;
+        remote_context_active_.store(false, std::memory_order_release);
         set_remote_context(false);
         transport_applied_ = false;
         played_track_.store(false, std::memory_order_release);
@@ -1163,6 +1204,7 @@ private:
             break;
         case CommandType::remote_load:
             remote_context_ = true;
+            remote_context_active_.store(true, std::memory_order_release);
             context_uri_.clear();
             context_tracks_.clear();
             playback_order_.clear();
@@ -1175,6 +1217,15 @@ private:
             set_track("", "");
             set_playing(false, true);
             set_remote_context(true);
+            if (command.arg == 0)
+                set_status(SPOTIFY_STATUS_ERROR,
+                    "Spotify sent an empty phone playback queue");
+            else if (command.arg < 0)
+                set_status(SPOTIFY_STATUS_ERROR,
+                    "Spotify phone queue had an invalid track index");
+            else
+                set_status(SPOTIFY_STATUS_CONNECTING,
+                    "Loading the track selected on your phone");
             transport_dirty_.store(true, std::memory_order_release);
             break;
         }
@@ -1182,7 +1233,7 @@ private:
 
     void run() noexcept {
         ensure_cspot_logger();
-        log("Spotify diagnostic build: session checkpoints enabled; CSpot logging muted");
+        log("Spotify diagnostic build: session checkpoints enabled; CSpot errors are redacted");
         try {
             run_loop();
         } catch (const std::bad_alloc &) {
@@ -1289,6 +1340,7 @@ private:
     std::atomic<bool> played_track_{false};
     std::atomic<bool> remote_playback_started_{false};
     std::atomic<bool> remote_paused_{true};
+    std::atomic<bool> remote_context_active_{true};
     std::atomic<bool> pcm_reported_{false};
     CommandRing commands_;
     PcmBlockRing ring_;

@@ -286,6 +286,10 @@ void SpircHandler::handleFrame(std::vector<uint8_t>& data) {
 
       if (playbackState->remoteTracks.size() == 0) {
         CSPOT_LOG(info, "No tracks in frame, stopping playback");
+        trackPlayer->resetState(true);
+        playbackState->setPlaybackState(PlaybackState::State::Paused);
+        this->notify();
+        sendEvent(EventType::REMOTE_LOAD, 0);
         break;
       }
 
@@ -296,15 +300,31 @@ void SpircHandler::handleFrame(std::vector<uint8_t>& data) {
 
       playbackState->syncWithRemote();
 
-      // Update track list in case we have a new one
-      trackQueue->updateTracks(playbackState->remoteFrame.state.position_ms,
-                               true);
+      // A phone LOAD can carry a stale/global index with a one-track window.
+      // That window has one unambiguous current track, so retry it at index 0.
+      const size_t remoteTrackCount = playbackState->remoteTracks.size();
+      bool queueAccepted = trackQueue->updateTracks(
+          playbackState->remoteFrame.state.position_ms, true);
+      if (!queueAccepted && remoteTrackCount == 1) {
+        playbackState->innerFrame.state.playing_track_index = 0;
+        queueAccepted = trackQueue->updateTracks(
+            playbackState->remoteFrame.state.position_ms, true);
+      }
+
+      if (!queueAccepted) {
+        CSPOT_LOG(error, "Rejected remote track queue index");
+        playbackState->setPlaybackState(PlaybackState::State::Paused);
+        trackPlayer->resetState(true);
+        this->notify();
+        sendEvent(EventType::REMOTE_LOAD, -static_cast<int>(remoteTrackCount));
+        break;
+      }
 
       this->notify();
 
       // Stop the current track, if any
+      sendEvent(EventType::REMOTE_LOAD, static_cast<int>(remoteTrackCount));
       trackPlayer->resetState();
-      sendEvent(EventType::REMOTE_LOAD);
       break;
     }
     case MessageType_kMessageTypeReplace: {

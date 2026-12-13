@@ -96,6 +96,14 @@ static void connect_audio_route_and_pause_state() {
     assert(!connect_resume_allowed(false, true, false));
 }
 
+static void connect_queue_rejects_invalid_remote_indexes() {
+    assert(connect_queue_index_valid(1, 0));
+    assert(connect_queue_index_valid(3, 2));
+    assert(!connect_queue_index_valid(0, 0));
+    assert(!connect_queue_index_valid(1, 1));
+    assert(!connect_queue_index_valid(40000, 40000));
+}
+
 static void shuffle_is_a_permutation_and_reshuffles() {
     const auto first = make_order(256, true, 17);
     const auto again = make_order(256, true, 17);
@@ -132,6 +140,7 @@ int main() {
     ring_accepts_unaligned_decoder_output();
     pause_sources_remain_independent();
     connect_audio_route_and_pause_state();
+    connect_queue_rejects_invalid_remote_indexes();
     shuffle_is_a_permutation_and_reshuffles();
     expiry_and_disconnect_states_are_explicit();
     premium_policy_never_selects_free_fallbacks();

@@ -137,6 +137,12 @@ inline constexpr bool connect_resume_allowed(bool output_allowed,
     return output_allowed && system_forced_pause && !phone_paused;
 }
 
+inline constexpr bool connect_queue_index_valid(std::size_t track_count,
+                                                 std::uint32_t playing_index) noexcept {
+    return track_count != 0 && playing_index <= 32767u &&
+        static_cast<std::size_t>(playing_index) < track_count;
+}
+
 enum class LinkState : std::uint8_t { Pairing, Connecting, Ready, Disconnected, Reauthorize };
 
 inline bool token_expired(std::uint64_t now_ms, std::uint64_t expires_ms) noexcept {
