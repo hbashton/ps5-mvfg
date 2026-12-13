@@ -791,12 +791,6 @@ private:
                 return;
             }
 
-            stage = "start Connect session worker";
-            log("Spotify diagnostic: starting Connect session worker");
-            if (!context->session->start())
-                throw std::runtime_error("Could not start Spotify session worker");
-            log("Spotify diagnostic: Connect session worker started");
-
             stage = "save refreshed credentials";
             const std::string saved = context->getCredentialsJson();
             if (!save_login(saved)) log("Could not save refreshed Spotify credentials");
@@ -805,6 +799,16 @@ private:
             log("Spotify diagnostic: constructing Connect playback handler");
             handler = std::make_shared<cspot::SpircHandler>(context);
             log("Spotify diagnostic: Connect playback handler constructed");
+
+            /* Match CSpot/Spot5 startup order: install the Mercury-ready
+               callback before starting its worker, so a fast connection
+               cannot be established before SpircHandler subscribes. */
+            stage = "start Connect session worker";
+            log("Spotify diagnostic: starting Connect session worker");
+            if (!context->session->start())
+                throw std::runtime_error("Could not start Spotify session worker");
+            log("Spotify diagnostic: Connect session worker started");
+
             stage = "register Spotify audio callback";
             handler->getTrackPlayer()->setDataCallback(
                 [this](std::uint8_t *data, std::size_t bytes,

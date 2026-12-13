@@ -472,21 +472,26 @@ void TrackQueue::runTask() {
   while (isRunning) {
     processSemaphore->twait(100);
 
-    // Make sure we have the newest access key
-    accessKey = accessKeyFetcher->getAccessKey();
-
     {
       // currentTracksIndex and preloadedTracks are mutated by other threads
       // under tracksMutex, read them under it as well
       std::scoped_lock lock(tracksMutex);
 
-      // No tracks loaded yet
-      if (currentTracksIndex < 0) {
+      // Do not request a Login5 token while the Connect device is idle. Apart
+      // from wasting a network request, repeated failed requests can trigger
+      // Spotify's rate limit before a phone has actually queued playback.
+      if (currentTracksIndex < 0 ||
+          static_cast<size_t>(currentTracksIndex) >= currentTracks.size() ||
+          preloadedTracks.empty()) {
         continue;
       }
 
       trackQueue = preloadedTracks;
     }
+
+    // Make sure we have the newest access key only when there are queued
+    // tracks that need metadata/CDN resolution.
+    accessKey = accessKeyFetcher->getAccessKey();
 
     for (auto& track : trackQueue) {
       if (track) {
