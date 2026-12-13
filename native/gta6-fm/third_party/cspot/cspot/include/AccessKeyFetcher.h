@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>      // or std::atomic
+#include <chrono>      // for steady_clock retry backoff
 #include <functional>  // for function
 #include <memory>      // for shared_ptr
 #include <string>      // for string
@@ -43,6 +44,7 @@ class AccessKeyFetcher {
   std::atomic<bool> keyPending = false;
   std::string accessKey;
   long long int expiresAt;
+  std::chrono::steady_clock::time_point nextAccessKeyRetry{};
 
   // Client token sent as a header on login5 requests
   std::string clientToken;

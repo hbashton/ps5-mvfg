@@ -13,6 +13,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cstdarg>
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
@@ -55,22 +56,63 @@ constexpr std::size_t kMaxHttpBody = 8 * 1024 * 1024;
 constexpr const char *kClientId = "65b708073fc0480ea92a077233ca87bd";
 constexpr const char *kSpclient = "https://spclient.wg.spotify.com/";
 
-std::atomic<unsigned> g_cspot_error_reports{0};
+std::mutex g_cspot_error_mutex;
+std::map<std::string, bool> g_cspot_error_sites;
+
+const char *login5_error_name(int code) noexcept {
+    switch (code) {
+    case 0: return "UNKNOWN_ERROR";
+    case 1: return "INVALID_CREDENTIALS";
+    case 2: return "BAD_REQUEST";
+    case 3: return "UNSUPPORTED_LOGIN_PROTOCOL";
+    case 4: return "TIMEOUT";
+    case 5: return "UNKNOWN_IDENTIFIER";
+    case 6: return "TOO_MANY_ATTEMPTS";
+    case 7: return "INVALID_PHONENUMBER";
+    case 8: return "TRY_AGAIN_LATER";
+    default: return "UNKNOWN_CODE";
+    }
+}
 
 class RedactedCSpotLogger final : public bell::AbstractLogger {
 public:
     void debug(std::string, int, std::string, const char *, ...) override {}
-    void error(std::string filename, int line, std::string, const char *, ...) override {
-        if (g_cspot_error_reports.fetch_add(1, std::memory_order_relaxed) >= 12) return;
+    void error(std::string filename, int line, std::string, const char *format, ...) override {
+        int login5_code = -1;
+        if (filename.find("AccessKeyFetcher.cpp") != std::string::npos && format &&
+            std::strcmp(format, "login5 error %d (%d/%d)") == 0) {
+            std::va_list args;
+            va_start(args, format);
+            login5_code = va_arg(args, int);
+            va_end(args);
+        }
+        std::string site = filename + ":" + std::to_string(line);
+        if (login5_code >= 0)
+            site += ":login5:" + std::to_string(login5_code);
+        {
+            std::lock_guard<std::mutex> guard(g_cspot_error_mutex);
+            if (g_cspot_error_sites.find(site) != g_cspot_error_sites.end()) return;
+            if (g_cspot_error_sites.size() >= 64) return;
+            g_cspot_error_sites.emplace(std::move(site), true);
+        }
         const char *component = "CSpot";
         if (filename.find("TrackQueue.cpp") != std::string::npos) component = "TrackQueue";
         else if (filename.find("TrackPlayer.cpp") != std::string::npos) component = "TrackPlayer";
         else if (filename.find("CDNAudioFile.cpp") != std::string::npos) component = "CDN audio";
         else if (filename.find("SpircHandler.cpp") != std::string::npos) component = "Connect handler";
-        char message[128];
-        std::snprintf(message, sizeof(message),
-                      "Spotify diagnostic: redacted CSpot error in %s at line %d",
-                      component, line);
+        else if (filename.find("AccessKeyFetcher.cpp") != std::string::npos) component = "AccessKeyFetcher";
+        else if (filename.find("MercurySession.cpp") != std::string::npos) component = "Mercury session";
+        else if (filename.find("ShannonConnection.cpp") != std::string::npos) component = "Shannon connection";
+        else if (filename.find("PlainConnection.cpp") != std::string::npos) component = "network connection";
+        char message[176];
+        if (login5_code >= 0)
+            std::snprintf(message, sizeof(message),
+                "Spotify diagnostic: AccessKeyFetcher login5 error %s (line %d)",
+                login5_error_name(login5_code), line);
+        else
+            std::snprintf(message, sizeof(message),
+                "Spotify diagnostic: redacted CSpot error in %s at line %d",
+                component, line);
         provider_log(message);
     }
     void info(std::string, int, std::string, const char *, ...) override {}

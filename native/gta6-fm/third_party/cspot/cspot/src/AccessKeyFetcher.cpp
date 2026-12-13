@@ -300,6 +300,9 @@ void AccessKeyFetcher::updateAccessKey() {
     // Already pending refresh request
     return;
   }
+  if (std::chrono::steady_clock::now() < nextAccessKeyRetry) {
+    return;
+  }
 
   keyPending = true;
   accessKey.clear();  // Expired keys are never reused if the refresh is offline.
@@ -309,6 +312,8 @@ void AccessKeyFetcher::updateAccessKey() {
 
   if (!updateClientToken()) {
     keyPending = false;
+    nextAccessKeyRetry = std::chrono::steady_clock::now() +
+                         std::chrono::seconds(2);
     return;
   }
 
@@ -328,6 +333,8 @@ void AccessKeyFetcher::updateAccessKey() {
     CSPOT_LOG(error, "Stored credentials too large (%d bytes)",
               (int)ctx->config.authData.size());
     keyPending = false;
+    nextAccessKeyRetry = std::chrono::steady_clock::now() +
+                         std::chrono::seconds(2);
     return;
   }
   stored.has_data = true;
@@ -446,6 +453,10 @@ void AccessKeyFetcher::updateAccessKey() {
 
   if (!success) {
     CSPOT_LOG(error, "Failed to fetch access token");
+    nextAccessKeyRetry = std::chrono::steady_clock::now() +
+                         std::chrono::seconds(2);
+  } else {
+    nextAccessKeyRetry = {};
   }
 
   keyPending = false;
