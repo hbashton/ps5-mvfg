@@ -518,6 +518,7 @@ dyn_done:
     struct alloc_shared s;
     memset(&s, 0, sizeof(s));
     s.magic = A_MAGIC;
+    s.fm_station_clone_magic = A_FM_STATION_CLONE_MAGIC;
     s.orig_setflip = cur;
     s.fn_create = create;
     s.fn_usleep = usleep_fn;

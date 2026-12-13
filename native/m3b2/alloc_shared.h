@@ -2,10 +2,13 @@
  * A one-shot SetFlip hook spawns a thread that mmaps RW memory; the payload copies a small code blob into it and lifts it
  * to R+X (kernel_mprotect); the thread then calls it. The blob writes a marker file via function pointers from this struct. */
 #pragma once
+#include <stddef.h>
 #include <stdint.h>
 
 #define A_MAGIC UINT64_C(0x6132334d46355350) /* "PS5FM32a" */
 #define A_PLACEHOLDER UINT64_C(0x5a5a4132425a5a5a)
+#define A_FM_STATION_CLONE_MAGIC UINT64_C(0x474236464d434c4e)
+#define A_FM_STATION_CLONE_BYTES 0xB00u
 
 struct alloc_shared {
     uint64_t magic;
@@ -89,4 +92,15 @@ struct alloc_shared {
     uint64_t fn_thread_name; /* int sceKernelGetThreadName(uint32_t tid, char *name) */
     uint64_t fn_soc_clock;   /* int sceKernelGetSocClock(uint32_t domains[32]) - [20] = GPU MHz */
     uint64_t fn_soc_power;   /* int sceKernelGetSocPowerConsumption(uint32_t raw[28]) - mW in raw[lane * 3] */
+    /* Explicitly owned backing storage for GTA6-FM's cloned radio station.
+     * Kept inside MVFG's alloc_shared page so the companion never claims an
+     * untracked address in the game's eboot image. */
+    uint64_t fm_station_clone_magic;
+    uint8_t fm_station_clone[A_FM_STATION_CLONE_BYTES];
 };
+
+#if defined(__cplusplus)
+static_assert(sizeof(struct alloc_shared) <= 0x1000, "alloc_shared must fit its reserved game page");
+#else
+_Static_assert(sizeof(struct alloc_shared) <= 0x1000, "alloc_shared must fit its reserved game page");
+#endif

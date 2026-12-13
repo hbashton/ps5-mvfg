@@ -22,14 +22,17 @@
 #include "fm_bridge.h"
 #include "offcave.h"
 #include "skipcave.h"
+#include "../../../m3b2/alloc_shared.h"
 
 #define TITLE       "PPSA38500"
 #define PAGE_RVA    0xE7C6000u
-#define PAGE_RVA_ALT 0xE7C3000u   // alternate clone location when MVFG occupies PAGE_RVA
+#define FM_CLONE_RVA (0xE7C7000u + (uint32_t)offsetof(struct alloc_shared, fm_station_clone))
+#define FM_CLONE_MAGIC_RVA (0xE7C7000u + (uint32_t)offsetof(struct alloc_shared, fm_station_clone_magic))
 #define MVFG_MAGIC  0x6765526d46355350ull  // "PS5FmReg" — MVFG reg_shared signature
 #define ST_SIZE     0x670u
 #define AS_OFF      0x700u
 #define AS_MAX      0x400u
+#define CLONE_BYTES A_FM_STATION_CLONE_BYTES
 #define OBJ_RVA     0xDCEC6C0u
 #define O_TAB       0x8u
 #define O_TAB_CNT   0x10u
@@ -47,6 +50,8 @@
 #define E_REQ       0x200u
 #define E_ON        0x3D7u
 #define RC_HASH     0xF60CF1EAu
+
+_Static_assert(CLONE_BYTES == AS_OFF + AS_MAX, "FM station clone layout must match its reserved MVFG buffer");
 
 // ECS vehicle detection
 #define RVA_PED      0xDCDBCB0u
@@ -164,6 +169,55 @@ static uint32_t joaat(const char *s) {
     uint32_t h = 0;
     for (; *s; s++) { uint8_t c = (uint8_t)*s; if (c >= 'A' && c <= 'Z') c |= 0x20; h += c; h += h << 10; h ^= h >> 6; }
     h += h << 3; h ^= h >> 11; return h + (h << 15);
+}
+
+static int game_mvfg_clone_is_valid(void) {
+    uint64_t v = 0, asset = 0;
+    uint32_t hash = 0;
+    if (!g_clone || rd(g_clone, &v, 8) || v != g_clone ||
+        rd(g_clone + 0x18, &v, 8) || v != g_clone + 0x20 ||
+        rd(g_clone + 0x198, &v, 8) || v != g_clone + 0x1A0 ||
+        rd(g_clone + 0x270, &v, 8) || v != g_clone + 0x278 ||
+        rd(g_clone + ST_ASSET, &asset, 8) || asset != g_clone + AS_OFF ||
+        rd(asset + 8, &hash, 4) || hash != RC_HASH)
+        return 0;
+    return 1;
+}
+
+static int game_mvfg_clone_storage_ready(void) {
+    uint64_t shared_magic = 0, clone_magic = 0;
+    return !rd(g_base + 0xE7C7000u, &shared_magic, 8) && shared_magic == A_MAGIC &&
+           !rd(g_base + FM_CLONE_MAGIC_RVA, &clone_magic, 8) && clone_magic == A_FM_STATION_CLONE_MAGIC;
+}
+
+static int game_mvfg_clone_reset(void) {
+    static const uint8_t zero[CLONE_BYTES];
+    return g_clone && !wr(g_clone, zero, sizeof zero) ? 0 : -1;
+}
+
+static int game_publish_new_clone(uint32_t count, uint32_t wheel, const uint64_t *list) {
+    if (!list || count >= 255 || wheel > count) return -1;
+    uint32_t old_change = 0;
+    if (rd(g_obj + O_CHANGE, &old_change, 4)) return -1;
+
+    const uint64_t old_tail = list[count];
+    const uint64_t displaced = list[wheel];
+    const uint32_t new_count = count + 1, new_wheel = wheel + 1, changed = 1;
+    int rc = wr(g_obj + O_LIST + 8ull * count, &displaced, 8);
+    if (!rc) rc = wr(g_obj + O_LIST + 8ull * wheel, &g_clone, 8);
+    if (!rc) rc = wr(g_obj + O_COUNT, &new_count, 4);
+    if (!rc) rc = wr(g_obj + O_WHEEL, &new_wheel, 4);
+    if (!rc) rc = wr(g_obj + O_CHANGE, &changed, 4);
+    if (!rc) return 0;
+
+    int rollback = 0;
+    if (wr(g_obj + O_WHEEL, &wheel, 4)) rollback = -1;
+    if (wr(g_obj + O_COUNT, &count, 4)) rollback = -1;
+    if (wr(g_obj + O_LIST + 8ull * wheel, &displaced, 8)) rollback = -1;
+    if (count != wheel && wr(g_obj + O_LIST + 8ull * count, &old_tail, 8)) rollback = -1;
+    if (wr(g_obj + O_CHANGE, &old_change, 4)) rollback = -1;
+    L(rollback ? "game_add: list publish failed; rollback incomplete" : "game_add: list publish failed; original wheel state restored");
+    return -1;
 }
 
 static int hexb(const char *h, uint8_t *o, int max) {
@@ -305,7 +359,10 @@ int game_init(game_log_fn log) {
     const int reg_ready = rd(g_base + 0xe7c6000u, &reg_magic, sizeof reg_magic) == 0 && reg_magic == MVFG_MAGIC;
     if (marker || reg_ready) {
         g_mvfg_detected = 1;
-        L("game: MVFG detected, will hijack station in-place; legacy FM overlay stays disabled");
+        /* MVFG reserves PAGE_RVA for shared state. The station clone lives in
+         * the explicitly reserved tail of MVFG's alloc_shared page. */
+        g_clone = g_base + FM_CLONE_RVA;
+        L("game: MVFG detected, isolated station clone enabled; legacy FM overlay stays disabled");
     } else {
         ov_init(g_base, g_pid);
         ov_set_log((void (*)(const char *, ...))L);
@@ -351,16 +408,21 @@ int game_add_custom(void) {
         L("game_add: unexpected count/wheel (%u/%u)", count, wheel);
         return -1;
     }
+    if (g_mvfg_detected && !game_mvfg_clone_storage_ready()) {
+        L("game_add: MVFG FM station storage is not initialized by this payload build; refusing to modify the wheel");
+        return -1;
+    }
 
     static uint64_t list[256];
     if (rd(g_obj + O_LIST, list, 8 * (count + 1))) { L("game_add: list read failed"); return -1; }
 
     // Coexistence: check if another payload (VI-Patch) already has Custom in the wheel
     // by looking for any station whose asset name hash is RC_HASH or VIP_RADIO_CUSTOM
-    int in_list = -1;
-    for (uint32_t i = 0; i < count; i++) if (list[i] == g_clone) in_list = (int)i;
+    int in_list = -1, in_wheel = -1;
+    for (uint32_t i = 0; i < count; i++) if (list[i] == g_clone) { in_list = (int)i; break; }
+    for (uint32_t i = 0; i < wheel; i++) if (list[i] == g_clone) { in_wheel = (int)i; break; }
 
-    if (in_list < 0 && g_vipatch_detected) {
+    if (in_list < 0 && g_vipatch_detected && !g_mvfg_detected) {
         for (uint32_t i = 0; i < wheel; i++) {
             if (!list[i]) continue;
             uint64_t as = 0; uint32_t h = 0;
@@ -374,90 +436,145 @@ int game_add_custom(void) {
         }
     }
 
-    /* The MVFG path reuses a station object instead of allocating our clone.
-     * If GTA6-FM is reloaded while that station is still in the wheel, attach
-     * to it by its asset hash instead of hijacking a second station (or using
-     * PAGE_RVA, which MVFG reserves for reg_shared). */
+    /* Do not attach to an unowned Custom object in MVFG mode. Earlier
+     * coexistence builds retagged a live wheel station in place; a running
+     * title must be restarted to discard that unsafe legacy object. */
     if (in_list < 0 && g_mvfg_detected) {
-        const uint32_t custom_hash = joaat("VIP_RADIO_CUSTOM");
-        for (uint32_t i = 0; i < wheel; i++) {
+        for (uint32_t i = 0; i < count; i++) {
             if (!list[i]) continue;
             uint64_t as = 0;
             uint32_t h = 0;
-            if (!rd(list[i] + ST_ASSET, &as, 8) && as && !rd(as + 8, &h, 4) && h == custom_hash) {
-                g_clone = list[i];
-                g_ext_custom = 1;
-                L("game_add: existing GTA6-FM Custom station found at index %u (%llx), attaching",
-                  i, (unsigned long long)g_clone);
-                game_ui_entry();
-                return 0;
+            if (!rd(list[i] + ST_ASSET, &as, 8) && as && !rd(as + 8, &h, 4) && h == RC_HASH && list[i] != g_clone) {
+                L("game_add: unowned Custom station at index %u (%llx); restart GTA VI before using the isolated clone",
+                  i, (unsigned long long)list[i]);
+                return -1;
             }
         }
+    }
+
+    const int clone_ready = g_mvfg_detected && game_mvfg_clone_is_valid();
+    if (g_mvfg_detected && in_list >= 0) {
+        if (!clone_ready) {
+            L("game_add: wheel points at the MVFG clone address, but the clone is invalid; refusing to rewrite it");
+            return -1;
+        }
+        if (in_wheel >= 0) {
+            L("game_add: MVFG-owned Custom clone already on wheel at index %d; leaving it untouched", in_wheel);
+            game_ui_entry();
+            return 0;
+        }
+        if ((uint32_t)in_list < wheel || wheel >= count) {
+            L("game_add: MVFG clone list state is inconsistent (slot %d, wheel %u, count %u)", in_list, wheel, count);
+            return -1;
+        }
+        uint32_t old_change = 0;
+        if (rd(g_obj + O_CHANGE, &old_change, 4)) {
+            L("game_add: could not read the radio-list change flag before restoring Custom");
+            return -1;
+        }
+        const uint64_t displaced = list[wheel];
+        if ((uint32_t)in_list > wheel && wr(g_obj + O_LIST + 8ull * (uint32_t)in_list, &displaced, 8)) {
+            L("game_add: could not move the hidden list entry while restoring Custom");
+            return -1;
+        }
+        if ((uint32_t)in_list > wheel && wr(g_obj + O_LIST + 8ull * wheel, &g_clone, 8)) {
+            int rollback = 0;
+            if (wr(g_obj + O_LIST + 8ull * wheel, &displaced, 8)) rollback = -1;
+            if (wr(g_obj + O_LIST + 8ull * (uint32_t)in_list, &g_clone, 8)) rollback = -1;
+            L(rollback ? "game_add: could not restore the Custom slot; rollback incomplete"
+                       : "game_add: could not restore the Custom slot; original list restored");
+            return -1;
+        }
+        uint32_t new_wheel = wheel + 1, changed = 1;
+        if (wr(g_obj + O_WHEEL, &new_wheel, 4)) {
+            if ((uint32_t)in_list > wheel) {
+                (void)wr(g_obj + O_LIST + 8ull * wheel, &displaced, 8);
+                (void)wr(g_obj + O_LIST + 8ull * (uint32_t)in_list, &g_clone, 8);
+            }
+            L("game_add: could not publish the restored Custom wheel count");
+            return -1;
+        }
+        if (wr(g_obj + O_CHANGE, &changed, 4)) {
+            (void)wr(g_obj + O_WHEEL, &wheel, 4);
+            if ((uint32_t)in_list > wheel) {
+                (void)wr(g_obj + O_LIST + 8ull * wheel, &displaced, 8);
+                (void)wr(g_obj + O_LIST + 8ull * (uint32_t)in_list, &g_clone, 8);
+            }
+            (void)wr(g_obj + O_CHANGE, &old_change, 4);
+            L("game_add: could not publish the restored Custom wheel slot");
+            return -1;
+        }
+        L("game_add: restored MVFG-owned Custom clone to wheel slot %u", wheel);
+        game_ui_entry();
+        return 0;
     }
 
     if (in_list >= 0)
         L("game_add: Custom already in list (index %d), refreshing", in_list);
 
-    uint64_t cur = rq(g_obj + O_CUR);
-    uint64_t tpl = 0;
-    int tpl_idx = -1;
-    static uint8_t st[ST_SIZE];
-    for (uint32_t i = 1; i < wheel && !tpl; i++) {
-        if (list[i] == cur || !list[i] || rd(list[i], st, ST_SIZE)) continue;
-        uint64_t s0, s18, s198, s270;
-        memcpy(&s0, st, 8); memcpy(&s18, st + 0x18, 8); memcpy(&s198, st + 0x198, 8); memcpy(&s270, st + 0x270, 8);
-        if (s0 == list[i] && s18 == s0 + 0x20 && s198 == s0 + 0x1A0 && s270 == s0 + 0x278) { tpl = list[i]; tpl_idx = (int)i; }
+    if (!clone_ready) {
+        uint64_t cur = rq(g_obj + O_CUR);
+        uint64_t tpl = 0;
+        static uint8_t st[ST_SIZE];
+        for (uint32_t i = 1; i < wheel && !tpl; i++) {
+            if (list[i] == cur || !list[i] || rd(list[i], st, ST_SIZE)) continue;
+            uint64_t s0, s18, s198, s270;
+            memcpy(&s0, st, 8); memcpy(&s18, st + 0x18, 8); memcpy(&s198, st + 0x198, 8); memcpy(&s270, st + 0x270, 8);
+            if (s0 == list[i] && s18 == s0 + 0x20 && s198 == s0 + 0x1A0 && s270 == s0 + 0x278) tpl = list[i];
+        }
+        if (!tpl) { L("game_add: no sane idle wheel station found"); return -1; }
+
+        uint64_t asset; memcpy(&asset, st + ST_ASSET, 8);
+        static uint8_t as[AS_MAX];
+        if (!asset || rd(asset, as, AS_MAX)) { L("game_add: template asset unreadable"); return -1; }
+        uint32_t alen = AS_MAX;
+        for (uint32_t k = 12; k + 5 <= AS_MAX; k++)
+            if (as[k] == 0x10 && as[k + 2] == 0xa0 && as[k + 3] == 0xaa && as[k + 4] == 0xaa) { alen = k; break; }
+
+        uint64_t c0 = g_clone, c18 = g_clone + 0x20, c198 = g_clone + 0x1A0, c270 = g_clone + 0x278, ca = g_clone + AS_OFF;
+        memcpy(st, &c0, 8); memcpy(st + 0x18, &c18, 8); memcpy(st + 0x198, &c198, 8); memcpy(st + 0x270, &c270, 8);
+        memcpy(st + ST_ASSET, &ca, 8);
+
+        {
+            uint32_t z32 = 0, ten = 0xa; uint64_t z64 = 0, m1 = ~0ull, x7f = 0x7f, c178 = 0x3e800000000ull, ff = 0xffffffffull, c3a8 = 0xbff0000000000000ull;
+            memcpy(st + 0x14, &z32, 4); memset(st + 0x20, 0, 0x100);
+            memcpy(st + 0x120, &ten, 4); memcpy(st + 0x124, &z64, 8); memcpy(st + 0x12c, &z32, 4);
+            memset(st + 0x160, 0, 0x30); memcpy(st + 0x168, &m1, 8); memcpy(st + 0x170, &x7f, 8); memcpy(st + 0x178, &c178, 8);
+            memcpy(st + 0x338, &ff, 8); memcpy(st + 0x340, &z32, 4); memcpy(st + 0x348, &x7f, 8); memcpy(st + 0x350, &x7f, 8);
+            memset(st + 0x358, 0, 0x10); memset(st + 0x370, 0, 0x38); memcpy(st + 0x3a8, &c3a8, 8);
+            memset(st + 0x3ef, 0, 0x612 - 0x3ef);
+        }
+
+        uint32_t h = joaat("VIP_RADIO_CUSTOM"); memcpy(as + 8, &h, 4);
+        if (alen > 0x48) { uint32_t z = 0; memcpy(as + 0x3c, &z, 4); memset(as + 0x40, 0, alen - 0x40); }
+        { uint32_t z = 0; memcpy(as + 0x38, &z, 4); }
+        { uint32_t m1 = 0xFFFFFFFFu; memcpy(st + 0x624, &m1, 4); }
+
+        static uint8_t clone_data[CLONE_BYTES];
+        static const uint8_t clone_zero[CLONE_BYTES];
+        memset(clone_data, 0, sizeof clone_data);
+        memcpy(clone_data, st, ST_SIZE);
+        memcpy(clone_data + AS_OFF, as, alen);
+        if (g_mvfg_detected && game_mvfg_clone_reset()) {
+            L("game_add: could not clear the reserved MVFG station buffer");
+            return -1;
+        }
+        if (wr(g_clone, clone_data, sizeof clone_data)) {
+            if (g_mvfg_detected && wr(g_clone, clone_zero, sizeof clone_zero))
+                L("game_add: clone write failed and reserved buffer cleanup also failed");
+            else
+                L("game_add: clone write failed");
+            return -1;
+        }
+        if (g_mvfg_detected && !game_mvfg_clone_is_valid()) {
+            (void)game_mvfg_clone_reset();
+            L("game_add: written MVFG clone failed validation; refusing to publish it");
+            return -1;
+        }
+        L("game_add: clone at %llx, name hash %08x", (unsigned long long)g_clone, h);
+    } else {
+        L("game_add: reusing the initialized MVFG clone at %llx", (unsigned long long)g_clone);
     }
-    if (!tpl) { L("game_add: no sane idle wheel station found"); return -1; }
-
-    uint64_t asset; memcpy(&asset, st + ST_ASSET, 8);
-    static uint8_t as[AS_MAX];
-    if (!asset || rd(asset, as, AS_MAX)) { L("game_add: template asset unreadable"); return -1; }
-    uint32_t alen = AS_MAX;
-    for (uint32_t k = 12; k + 5 <= AS_MAX; k++)
-        if (as[k] == 0x10 && as[k + 2] == 0xa0 && as[k + 3] == 0xaa && as[k + 4] == 0xaa) { alen = k; break; }
-
-    // MVFG mode: hijack one idle station in-place
-    if (g_mvfg_detected && in_list < 0) {
-        uint32_t h = joaat("VIP_RADIO_CUSTOM");
-        wr(asset + 8, &h, 4);
-        if (alen > 0x48) { uint32_t z = 0; wr(asset + 0x3c, &z, 4); }
-        { uint32_t z = 0; wr(asset + 0x38, &z, 4); }
-        { uint32_t m1 = 0xFFFFFFFFu; wr(tpl + 0x624, &m1, 4); }
-        g_clone = tpl;
-        L("game_add: MVFG — hijacked station index %d (%llx) as Custom, hash %08x",
-          tpl_idx, (unsigned long long)tpl, h);
-        game_ui_entry();
-        return 0;
-    }
-
-    uint64_t c0 = g_clone, c18 = g_clone + 0x20, c198 = g_clone + 0x1A0, c270 = g_clone + 0x278, ca = g_clone + AS_OFF;
-    memcpy(st, &c0, 8); memcpy(st + 0x18, &c18, 8); memcpy(st + 0x198, &c198, 8); memcpy(st + 0x270, &c270, 8);
-    memcpy(st + ST_ASSET, &ca, 8);
-
-    {
-        uint32_t z32 = 0, ten = 0xa; uint64_t z64 = 0, m1 = ~0ull, x7f = 0x7f, c178 = 0x3e800000000ull, ff = 0xffffffffull, c3a8 = 0xbff0000000000000ull;
-        memcpy(st + 0x14, &z32, 4); memset(st + 0x20, 0, 0x100);
-        memcpy(st + 0x120, &ten, 4); memcpy(st + 0x124, &z64, 8); memcpy(st + 0x12c, &z32, 4);
-        memset(st + 0x160, 0, 0x30); memcpy(st + 0x168, &m1, 8); memcpy(st + 0x170, &x7f, 8); memcpy(st + 0x178, &c178, 8);
-        memcpy(st + 0x338, &ff, 8); memcpy(st + 0x340, &z32, 4); memcpy(st + 0x348, &x7f, 8); memcpy(st + 0x350, &x7f, 8);
-        memset(st + 0x358, 0, 0x10); memset(st + 0x370, 0, 0x38); memcpy(st + 0x3a8, &c3a8, 8);
-        memset(st + 0x3ef, 0, 0x612 - 0x3ef);
-    }
-
-    uint32_t h = joaat("VIP_RADIO_CUSTOM"); memcpy(as + 8, &h, 4);
-    if (alen > 0x48) { uint32_t z = 0; memcpy(as + 0x3c, &z, 4); memset(as + 0x40, 0, alen - 0x40); }
-    { uint32_t z = 0; memcpy(as + 0x38, &z, 4); }
-
-    static uint8_t zero[0x1000 - AS_OFF];
-    if (wr(g_clone + AS_OFF, zero, sizeof zero) || wr(g_clone + AS_OFF, as, alen) || wr(g_clone, st, ST_SIZE)) {
-        L("game_add: clone write failed"); return -1;
-    }
-
-    // D1: no physical slot for clone
-    { uint32_t m1 = 0xFFFFFFFFu; wr(g_clone + 0x624, &m1, 4); }
-
-    L("game_add: clone at %llx, name hash %08x", (unsigned long long)g_clone, h);
 
     if (in_list >= 0) {
         uint32_t one = 1; wr(g_obj + O_CHANGE, &one, 4);
@@ -466,13 +583,10 @@ int game_add_custom(void) {
         return 0;
     }
 
-    uint32_t c1 = count + 1, w1 = wheel + 1, one = 1;
-    int r = wr(g_obj + O_LIST + 8ull * count, &list[wheel], 8);
-    if (!r) r = wr(g_obj + O_COUNT, &c1, 4);
-    if (!r) r = wr(g_obj + O_LIST + 8ull * wheel, &g_clone, 8);
-    if (!r) r = wr(g_obj + O_WHEEL, &w1, 4);
-    if (!r) r = wr(g_obj + O_CHANGE, &one, 4);
-    if (r) { L("game_add: list write failed"); return -1; }
+    if (game_publish_new_clone(count, wheel, list)) {
+        L("game_add: could not add Custom to the radio wheel");
+        return -1;
+    }
     L("game_add: Custom station added to wheel (slot %u)", wheel);
 
     game_ui_entry();
@@ -1479,11 +1593,15 @@ int game_check_readd(void) {
     if (!obj) return 0;
     g_obj = obj;
     uint32_t count = rdw(obj + O_COUNT), wheel = rdw(obj + O_WHEEL);
-    if (count < 1 || count > 255) return 0;
+    if (count < 1 || count > 255 || wheel > count || wheel > 64) return 0;
     static uint64_t list[256];
     if (rd(obj + O_LIST, list, 8ull * count)) return 0;
-    for (uint32_t i = 0; i < count; i++)
+    for (uint32_t i = 0; i < wheel; i++)
         if (list[i] == g_clone) return 0;
+    if (g_mvfg_detected && g_clone && count >= 141 && (wheel == 22 || wheel == 23)) {
+        L("game: Custom is outside the visible radio wheel, re-adding it");
+        return 1;
+    }
     if (count == 141 && wheel == 22) {
         L("game: radio list rebuilt without Custom, re-adding");
         return 1;
