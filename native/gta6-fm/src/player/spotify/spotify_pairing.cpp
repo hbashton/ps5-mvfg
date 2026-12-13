@@ -156,7 +156,7 @@ std::optional<std::map<std::string, std::string>> Pairing::next_query() {
         return std::nullopt;
     }
     if (inbox_.size() < line + 1 + length) return std::nullopt;
-    const std::string form = inbox_.substr(line + 1, length);
+    std::string form = inbox_.substr(line + 1, length);
     inbox_.erase(0, line + 1 + length);
     mg_header fields[10]{};
     const int count = mg_split_form_urlencoded(form.data(), fields, 10);
