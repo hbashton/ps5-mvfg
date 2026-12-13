@@ -71,13 +71,14 @@ std::vector<uint8_t> AuthChallenges::solveApHello(
   pb_release(APResponseMessage_fields, &apResponse);
   if (!pbDecode(apResponse, APResponseMessage_fields, skipSize) ||
       !apResponse.has_challenge ||
-      !apResponse.challenge.login_crypto_challenge.has_diffie_hellman ||
-      apResponse.challenge.login_crypto_challenge.diffie_hellman.gs.size != 96) {
+      !apResponse.challenge.login_crypto_challenge.has_diffie_hellman) {
     pb_release(APResponseMessage_fields, &apResponse);
     apResponse = {};
     throw std::runtime_error("Malformed Spotify AP response");
   }
 
+  // Nanopb declares gs as a required fixed-length 96-byte field and rejects
+  // packets that do not contain the full value before this copy.
   auto diffieKey = std::vector<uint8_t>(
       apResponse.challenge.login_crypto_challenge.diffie_hellman.gs,
       apResponse.challenge.login_crypto_challenge.diffie_hellman.gs + 96);
