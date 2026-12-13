@@ -27,7 +27,10 @@ class PlaybackState {
 
  public:
   // Serializes local Load operations against remote Load/Replace frames.
-  std::mutex frameMutex;
+  // Serializes protobuf-owned frame memory and sequence updates. Recursive
+  // because SpircHandler holds it for multi-field transactions and calls the
+  // public state helpers below.
+  std::recursive_mutex frameMutex;
   Frame innerFrame;
   Frame remoteFrame;
 

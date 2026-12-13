@@ -101,6 +101,7 @@ PlaybackState::~PlaybackState() {
 }
 
 void PlaybackState::setPlaybackState(const PlaybackState::State state) {
+  std::lock_guard<std::recursive_mutex> lock(frameMutex);
   switch (state) {
     case State::Loading:
       // Prepare the playback at position 0
@@ -127,6 +128,7 @@ void PlaybackState::setPlaybackState(const PlaybackState::State state) {
 }
 
 void PlaybackState::syncWithRemote() {
+  std::lock_guard<std::recursive_mutex> lock(frameMutex);
   const char* remoteContextUri = remoteFrame.state.context_uri;
   if (remoteContextUri == nullptr) {
     CSPOT_LOG(error, "Remote playback frame has no context URI");
@@ -148,10 +150,12 @@ void PlaybackState::syncWithRemote() {
 }
 
 bool PlaybackState::isActive() {
+  std::lock_guard<std::recursive_mutex> lock(frameMutex);
   return innerFrame.device_state.is_active;
 }
 
 void PlaybackState::setActive(bool isActive) {
+  std::lock_guard<std::recursive_mutex> lock(frameMutex);
   innerFrame.device_state.is_active = isActive;
   if (isActive) {
     innerFrame.device_state.became_active_at =
@@ -161,27 +165,40 @@ void PlaybackState::setActive(bool isActive) {
 }
 
 void PlaybackState::updatePositionMs(uint32_t position) {
+  std::lock_guard<std::recursive_mutex> lock(frameMutex);
   innerFrame.state.position_ms = position;
   innerFrame.state.position_measured_at =
       ctx->timeProvider->getSyncedTimestamp();
 }
 
 void PlaybackState::setVolume(uint32_t volume) {
+  std::lock_guard<std::recursive_mutex> lock(frameMutex);
   innerFrame.device_state.volume = volume;
   ctx->config.volume = volume;
 }
 
 bool PlaybackState::decodeRemoteFrame(std::vector<uint8_t>& data) {
+  std::lock_guard<std::recursive_mutex> lock(frameMutex);
   pb_release(Frame_fields, &remoteFrame);
+  remoteFrame = {};
+  remoteFrame.state.track.funcs.decode = &TrackReference::pbDecodeTrackList;
+  remoteFrame.state.track.arg = &remoteTracks;
 
   remoteTracks.clear();
 
-  pbDecode(remoteFrame, Frame_fields, data);
-
+  if (data.empty() || !pbDecode(remoteFrame, Frame_fields, data)) {
+    pb_release(Frame_fields, &remoteFrame);
+    remoteFrame = {};
+    remoteFrame.state.track.funcs.decode = &TrackReference::pbDecodeTrackList;
+    remoteFrame.state.track.arg = &remoteTracks;
+    remoteTracks.clear();
+    return false;
+  }
   return true;
 }
 
 std::vector<uint8_t> PlaybackState::encodeCurrentFrame(MessageType typ) {
+  std::lock_guard<std::recursive_mutex> lock(frameMutex);
   // Prepare current frame info
   innerFrame.version = 1;
   innerFrame.seq_nr = this->seqNum;
@@ -219,6 +236,8 @@ void PlaybackState::addCapability(CapabilityType typ, int intValue,
   for (int x = 0; x < stringValue.size(); x++) {
     pbPutString(stringValue[x],
                 this->innerFrame.device_state.capabilities[capabilityIndex]
+                    .stringValue[x],
+                sizeof this->innerFrame.device_state.capabilities[capabilityIndex]
                     .stringValue[x]);
   }
 

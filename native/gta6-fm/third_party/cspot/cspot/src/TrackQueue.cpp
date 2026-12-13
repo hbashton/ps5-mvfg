@@ -6,6 +6,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <stdexcept>
 
 #include "AccessKeyFetcher.h"
 #include "BellTask.h"
@@ -127,7 +128,7 @@ void TrackInfo::loadPbEpisode(Episode* pbEpisode,
 
   name = std::string(pbEpisode->name);
 
-  if (pbEpisode->covers->image_count > 0) {
+  if (pbEpisode->covers != nullptr && pbEpisode->covers->image_count > 0) {
     // Handle episode info
     auto imageId = pbArrayToVector(pbEpisode->covers->image[0].file_id);
     imageUrl = "https://i.scdn.co/image/" + bytesToHexString(imageId);
@@ -141,7 +142,8 @@ void TrackInfo::loadPbEpisode(Episode* pbEpisode,
 QueuedTrack::QueuedTrack(TrackReference& ref,
                          std::shared_ptr<cspot::Context> ctx,
                          uint32_t requestedPosition)
-    : requestedPosition(requestedPosition), ctx(ctx) {
+    : ctx(ctx) {
+  this->requestedPosition.store(requestedPosition, std::memory_order_relaxed);
   // A file id alone cannot prove which playback instance a notification is
   // about (same track queued twice, PREV restart), so every queue entry gets
   // a process-unique sequence number woven into its identifier
@@ -168,7 +170,7 @@ QueuedTrack::~QueuedTrack() {
 }
 
 std::shared_ptr<cspot::CDNAudioFile> QueuedTrack::getAudioFile() {
-  if (state != State::READY) {
+  if (state.load(std::memory_order_acquire) != State::READY) {
     return nullptr;
   }
 
@@ -180,7 +182,8 @@ void QueuedTrack::stepParseMetadata(Track* pbTrack, Episode* pbEpisode) {
   bool canPlay = false;
   AudioFile* selectedFiles = nullptr;
 
-  const char* countryCode = ctx->config.countryCode.c_str();
+  const std::string countryCodeValue = ctx->session->getCountryCode();
+  const char* countryCode = countryCodeValue.c_str();
 
   if (ref.type == TrackReference::Type::TRACK) {
     CSPOT_LOG(info, "Track name: %s", pbTrack->name);
@@ -267,27 +270,32 @@ void QueuedTrack::stepLoadAudioFile(
     std::mutex& trackListMutex,
     std::shared_ptr<bell::WrappedSemaphore> updateSemaphore) {
   // Request audio key
+  state = State::PENDING_KEY;
   this->pendingAudioKeyRequest = ctx->session->requestAudioKey(
       trackId, fileId,
-      [this, &trackListMutex, updateSemaphore](
+      [weakTrack = weak_from_this(), &trackListMutex, updateSemaphore](
           bool success, const std::vector<uint8_t>& audioKey) {
+        auto self = weakTrack.lock();
+        if (!self) return;
         std::scoped_lock lock(trackListMutex);
 
-        if (success) {
+        if (success && audioKey.size() >= sizeof(uint32_t)) {
           CSPOT_LOG(info, "Got audio key");
-          this->audioKey =
+          self->audioKey =
               std::vector<uint8_t>(audioKey.begin() + 4, audioKey.end());
 
-          state = State::CDN_REQUIRED;
+          self->state = State::CDN_REQUIRED;
         } else {
           CSPOT_LOG(error, "Failed to get audio key");
-          state = State::FAILED;
-          loadedSemaphore->give();
+          self->state = State::FAILED;
+          self->loadedSemaphore->give();
         }
         updateSemaphore->give();
       });
-
-  state = State::PENDING_KEY;
+  if (pendingAudioKeyRequest == 0) {
+    state = State::FAILED;
+    loadedSemaphore->give();
+  }
 }
 
 void QueuedTrack::stepLoadCDNUrl(const std::string& accessKey) {
@@ -309,19 +317,31 @@ void QueuedTrack::stepLoadCDNUrl(const std::string& accessKey) {
     auto req = bell::HTTPClient::get(
         requestUrl, {bell::HTTPClient::ValueHeader(
                         {"Authorization", "Bearer " + accessKey})});
+    if (!req) throw std::runtime_error("Spotify CDN request failed");
 
     // Wait for response
     std::string_view result = req->body();
 
 #ifdef BELL_ONLY_CJSON
-    cJSON* jsonResult = cJSON_ParseWithLength(result.data(), result.size());
-    cdnUrl = cJSON_GetArrayItem(cJSON_GetObjectItem(jsonResult, "cdnurl"), 0)
-                 ->valuestring;
-    cJSON_Delete(jsonResult);
+    auto cjsonDeleter = [](cJSON* value) { cJSON_Delete(value); };
+    std::unique_ptr<cJSON, decltype(cjsonDeleter)> jsonResult(
+        cJSON_ParseWithLength(result.data(), result.size()), cjsonDeleter);
+    cJSON* cdnUrls = jsonResult ? cJSON_GetObjectItemCaseSensitive(jsonResult.get(), "cdnurl") : nullptr;
+    cJSON* firstUrl = cJSON_IsArray(cdnUrls) ? cJSON_GetArrayItem(cdnUrls, 0) : nullptr;
+    if (!cJSON_IsString(firstUrl) || firstUrl->valuestring == nullptr) {
+      throw std::runtime_error("Invalid Spotify CDN URL response");
+    }
+    cdnUrl = firstUrl->valuestring;
 #else
     auto jsonResult = nlohmann::json::parse(result);
-    cdnUrl = jsonResult["cdnurl"][0];
+    if (!jsonResult.is_object() || !jsonResult.contains("cdnurl") ||
+        !jsonResult["cdnurl"].is_array() || jsonResult["cdnurl"].empty() ||
+        !jsonResult["cdnurl"][0].is_string())
+      throw std::runtime_error("Invalid Spotify CDN URL response");
+    cdnUrl = jsonResult["cdnurl"][0].get<std::string>();
 #endif
+    if (cdnUrl.empty() || cdnUrl.size() > 4096)
+      throw std::runtime_error("Invalid Spotify CDN URL length");
 
     CSPOT_LOG(info, "Spotify CDN URL resolved");
     state = State::READY;
@@ -350,38 +370,55 @@ void QueuedTrack::stepLoadMetadata(
       ref.type == TrackReference::Type::TRACK ? "track" : "episode",
       bytesToHexString(ref.gid).c_str());
 
-  auto responseHandler = [this, pbTrack, pbEpisode, &trackListMutex,
-                          updateSemaphore](MercurySession::Response& res) {
+  auto responseHandler = [weakTrack = weak_from_this(), pbTrack, pbEpisode,
+                          &trackListMutex, updateSemaphore](
+                             MercurySession::Response& res) {
+    auto self = weakTrack.lock();
+    if (!self) return;
     std::scoped_lock lock(trackListMutex);
 
-    if (res.parts.size() == 0) {
+    if (res.fail || res.parts.empty()) {
       // Invalid metadata, cannot proceed
-      state = State::FAILED;
+      self->state = State::FAILED;
       updateSemaphore->give();
-      loadedSemaphore->give();
+      self->loadedSemaphore->give();
       return;
     }
 
     // Parse the metadata
-    if (ref.type == TrackReference::Type::TRACK) {
+    bool decoded = false;
+    if (self->ref.type == TrackReference::Type::TRACK) {
       pb_release(Track_fields, pbTrack);
-      pbDecode(*pbTrack, Track_fields, res.parts[0]);
+      decoded = pbDecode(*pbTrack, Track_fields, res.parts[0]);
     } else {
       pb_release(Episode_fields, pbEpisode);
-      pbDecode(*pbEpisode, Episode_fields, res.parts[0]);
+      decoded = pbDecode(*pbEpisode, Episode_fields, res.parts[0]);
+    }
+    if (!decoded) {
+      if (self->ref.type == TrackReference::Type::TRACK)
+        pb_release(Track_fields, pbTrack);
+      else
+        pb_release(Episode_fields, pbEpisode);
+      self->state = State::FAILED;
+      self->loadedSemaphore->give();
+      updateSemaphore->give();
+      return;
     }
 
     // Parse received metadata
-    stepParseMetadata(pbTrack, pbEpisode);
+    self->stepParseMetadata(pbTrack, pbEpisode);
 
     updateSemaphore->give();
   };
+  // Publish pending state before a fast response can run its callback.
+  state = State::PENDING_META;
   // Execute the request
   pendingMercuryRequest = ctx->session->execute(
       MercurySession::RequestType::GET, requestUrl, responseHandler);
-
-  // Set the state to pending
-  state = State::PENDING_META;
+  if (pendingMercuryRequest == 0) {
+    state = State::FAILED;
+    loadedSemaphore->give();
+  }
 }
 
 TrackQueue::TrackQueue(std::shared_ptr<cspot::Context> ctx,
@@ -403,7 +440,8 @@ TrackQueue::TrackQueue(std::shared_ptr<cspot::Context> ctx,
   pbEpisode = Episode_init_zero;
 
   // Start the task
-  startTask();
+  isRunning = true;
+  if (!startTask()) isRunning = false;
 };
 
 TrackQueue::~TrackQueue() {
@@ -427,8 +465,6 @@ TrackInfo TrackQueue::getTrackInfo(std::string_view identifier) {
 }
 
 void TrackQueue::runTask() {
-  isRunning = true;
-
   std::scoped_lock lock(runningMutex);
 
   std::deque<std::shared_ptr<QueuedTrack>> trackQueue;
@@ -461,11 +497,18 @@ void TrackQueue::runTask() {
 }
 
 void TrackQueue::stopTask() {
-  if (isRunning) {
-    isRunning = false;
-    processSemaphore->give();
+  isRunning.store(false, std::memory_order_release);
+  processSemaphore->give();
+  {
     std::scoped_lock lock(runningMutex);
   }
+  waitTask();
+}
+
+void TrackQueue::onTaskFailure() noexcept {
+  isRunning.store(false, std::memory_order_release);
+  if (processSemaphore) processSemaphore->give();
+  if (playableSemaphore) playableSemaphore->give();
 }
 
 std::shared_ptr<QueuedTrack> TrackQueue::consumeTrack(
@@ -563,6 +606,7 @@ bool TrackQueue::queueNextTrack(int offset, uint32_t positionMs) {
 }
 
 bool TrackQueue::skipTrack(SkipDirection dir, bool expectNotify) {
+  std::lock_guard<std::recursive_mutex> frameLock(playbackState->frameMutex);
   std::scoped_lock lock(tracksMutex);
 
   return skipTrackUnlocked(dir, expectNotify);
@@ -572,12 +616,15 @@ bool TrackQueue::skipTrackUnlocked(SkipDirection dir, bool expectNotify) {
   bool skipped = true;
 
   if (dir == SkipDirection::PREV) {
-    uint64_t position =
+    const auto now = ctx->timeProvider->getSyncedTimestamp();
+    const uint64_t elapsed = now >= playbackState->innerFrame.state.position_measured_at
+                                 ? now - playbackState->innerFrame.state.position_measured_at
+                                 : 0;
+    const uint64_t position =
         !playbackState->innerFrame.state.has_position_ms
             ? 0
-            : playbackState->innerFrame.state.position_ms +
-                  ctx->timeProvider->getSyncedTimestamp() -
-                  playbackState->innerFrame.state.position_measured_at;
+            : static_cast<uint64_t>(playbackState->innerFrame.state.position_ms) +
+                  elapsed;
 
     if (currentTracksIndex > 0 && position < 3000) {
       queueNextTrack(-1);
@@ -619,6 +666,7 @@ bool TrackQueue::skipTrackUnlocked(SkipDirection dir, bool expectNotify) {
 
 TrackQueue::Reached TrackQueue::notifyTrackReached(
     std::string_view identifier, std::shared_ptr<QueuedTrack>& current) {
+  std::lock_guard<std::recursive_mutex> frameLock(playbackState->frameMutex);
   std::scoped_lock lock(tracksMutex);
 
   if (currentTracksIndex == -1 || currentTracksIndex >= currentTracks.size() ||
@@ -679,6 +727,7 @@ size_t TrackQueue::tracksRemaining() {
 }
 
 bool TrackQueue::jumpTo(size_t index) {
+  std::lock_guard<std::recursive_mutex> frameLock(playbackState->frameMutex);
   std::scoped_lock lock(tracksMutex);
   if (index >= currentTracks.size()) {
     return false;
@@ -707,16 +756,28 @@ bool TrackQueue::hasTracks() {
 
 bool TrackQueue::isFinished() {
   std::scoped_lock lock(tracksMutex);
-  return currentTracksIndex >= currentTracks.size() - 1;
+  return currentTracks.empty() || currentTracksIndex < 0 ||
+         static_cast<size_t>(currentTracksIndex) >= currentTracks.size() - 1;
 }
 
 bool TrackQueue::updateTracks(uint32_t requestedPosition, bool initial) {
+  std::lock_guard<std::recursive_mutex> frameLock(playbackState->frameMutex);
   std::scoped_lock lock(tracksMutex);
   bool cleared = true;
 
   // Copy requested track list
   currentTracks = playbackState->remoteTracks;
-  currentTracksIndex = playbackState->innerFrame.state.playing_track_index;
+  const uint32_t requestedIndex =
+      playbackState->innerFrame.state.playing_track_index;
+  if (requestedIndex > static_cast<uint32_t>(INT16_MAX) ||
+      (!currentTracks.empty() && requestedIndex >= currentTracks.size())) {
+    currentTracks.clear();
+    currentTracksIndex = -1;
+    preloadedTracks.clear();
+    notifyPending = false;
+    return false;
+  }
+  currentTracksIndex = static_cast<int16_t>(requestedIndex);
 
   if (initial) {
     // Clear preloaded tracks

@@ -2,6 +2,7 @@
 
 #include <string.h>     // for memcpy
 #include <memory>       // for shared_ptr
+#include <limits>
 #include <mutex>        // for scoped_lock
 #include <stdexcept>    // for runtime_error
 #include <type_traits>  // for remove_extent_t, __underlying_type_impl<>:...
@@ -21,18 +22,31 @@
 
 using namespace cspot;
 
+namespace {
+struct MercuryHeaderRelease {
+  Header* header;
+  ~MercuryHeaderRelease() {
+    if (header) pb_release(Header_fields, header);
+  }
+};
+}  // namespace
+
 MercurySession::MercurySession(std::shared_ptr<TimeProvider> timeProvider)
     : bell::Task("mercury_dispatcher", 4 * 1024, 3, 1) {
   this->timeProvider = timeProvider;
 }
 
 MercurySession::~MercurySession() {
-  std::scoped_lock lock(this->isRunningMutex);
+  disconnect();
 }
 
 void MercurySession::runTask() {
-  isRunning = true;
   std::scoped_lock lock(this->isRunningMutex);
+
+  if (!isRunning) {
+    connected = false;
+    return;
+  }
 
   this->executeEstabilishedCallback = true;
   connected = true;  // the session authenticates before starting this task
@@ -101,7 +115,8 @@ bool MercurySession::triggerTimeout() {
     return true;
   auto currentTimestamp = timeProvider->getSyncedTimestamp();
 
-  if (currentTimestamp - this->lastPingTimestamp > PING_TIMEOUT_MS) {
+  const auto lastPing = lastPingTimestamp.load(std::memory_order_acquire);
+  if (currentTimestamp - lastPing > PING_TIMEOUT_MS) {
     CSPOT_LOG(debug, "Reconnection required, no ping received");
     return true;
   }
@@ -110,6 +125,7 @@ bool MercurySession::triggerTimeout() {
 }
 
 void MercurySession::unregister(uint64_t sequenceId) {
+  std::scoped_lock lock(callbacksMutex);
   auto callback = this->callbacks.find(sequenceId);
 
   if (callback != this->callbacks.end()) {
@@ -118,6 +134,7 @@ void MercurySession::unregister(uint64_t sequenceId) {
 }
 
 void MercurySession::unregisterAudioKey(uint32_t sequenceId) {
+  std::scoped_lock lock(callbacksMutex);
   auto callback = this->audioKeyCallbacks.find(sequenceId);
 
   if (callback != this->audioKeyCallbacks.end()) {
@@ -134,10 +151,33 @@ void MercurySession::disconnect() {
   if (conn) conn->close();
   connlock.unlock();
 
-  std::scoped_lock lock(this->isRunningMutex);
+  {
+    std::scoped_lock lock(this->isRunningMutex);
+  }
+  waitTask();
+}
+
+bool MercurySession::start() {
+  bool expected = false;
+  if (!isRunning.compare_exchange_strong(expected, true,
+                                         std::memory_order_acq_rel))
+    return !taskFailed();
+  if (!startTask()) {
+    isRunning.store(false, std::memory_order_release);
+    connected.store(false, std::memory_order_release);
+    return false;
+  }
+  return true;
+}
+
+void MercurySession::onTaskFailure() noexcept {
+  isRunning.store(false, std::memory_order_release);
+  connected.store(false, std::memory_order_release);
+  try { failAllPending(); } catch (...) {}
 }
 
 std::string MercurySession::getCountryCode() {
+  std::scoped_lock lock(countryCodeMutex);
   return this->countryCode;
 }
 
@@ -157,10 +197,13 @@ void MercurySession::handlePacket() {
         CSPOT_LOG(error, "Country code response is shorter than two bytes");
         break;
       }
-      this->countryCode = std::string();
-      this->countryCode.resize(2);
-      memcpy(this->countryCode.data(), packet.data.data(), 2);
-      CSPOT_LOG(debug, "Received country code %s", this->countryCode.c_str());
+      std::string countryCode(2, '\0');
+      memcpy(countryCode.data(), packet.data.data(), 2);
+      {
+        std::scoped_lock lock(countryCodeMutex);
+        this->countryCode = std::move(countryCode);
+      }
+      CSPOT_LOG(debug, "Received country code %s", getCountryCode().c_str());
       break;
     }
     case RequestType::AUDIO_KEY_FAILURE_RESPONSE:
@@ -174,10 +217,19 @@ void MercurySession::handlePacket() {
       }
       auto seqId = ntohl(extract<uint32_t>(packet.data, 0));
 
-      if (this->audioKeyCallbacks.count(seqId) > 0) {
-        auto success = static_cast<RequestType>(packet.command) ==
-                       RequestType::AUDIO_KEY_SUCCESS_RESPONSE;
-        this->audioKeyCallbacks[seqId](success, packet.data);
+      AudioKeyCallback callback;
+      {
+        std::scoped_lock lock(callbacksMutex);
+        auto it = audioKeyCallbacks.find(seqId);
+        if (it != audioKeyCallbacks.end()) {
+          callback = std::move(it->second);
+          audioKeyCallbacks.erase(it);
+        }
+      }
+      if (callback) {
+        const auto success = static_cast<RequestType>(packet.command) ==
+                             RequestType::AUDIO_KEY_SUCCESS_RESPONSE;
+        callback(success, packet.data);
       }
 
       break;
@@ -188,20 +240,35 @@ void MercurySession::handlePacket() {
       CSPOT_LOG(debug, "Received mercury packet");
 
       auto response = this->decodeResponse(packet.data);
-      if (this->callbacks.count(response.sequenceId) > 0) {
-        auto seqId = response.sequenceId;
-        this->callbacks[response.sequenceId](response);
-        this->callbacks.erase(this->callbacks.find(seqId));
+      MercuryHeaderRelease release{&response.mercuryHeader};
+      ResponseCallback callback;
+      {
+        std::scoped_lock lock(callbacksMutex);
+        auto it = callbacks.find(response.sequenceId);
+        if (it != callbacks.end()) {
+          callback = std::move(it->second);
+          callbacks.erase(it);
+        }
       }
+      if (callback) callback(response);
       break;
     }
     case RequestType::SUBRES: {
       auto response = decodeResponse(packet.data);
+      MercuryHeaderRelease release{&response.mercuryHeader};
+      if (response.fail || !response.mercuryHeader.uri) {
+        CSPOT_LOG(error, "Ignoring malformed Mercury subscription response");
+        break;
+      }
 
       auto uri = std::string(response.mercuryHeader.uri);
-      if (this->subscriptions.count(uri) > 0) {
-        this->subscriptions[uri](response);
+      ResponseCallback callback;
+      {
+        std::scoped_lock lock(callbacksMutex);
+        auto it = subscriptions.find(uri);
+        if (it != subscriptions.end()) callback = it->second;
       }
+      if (callback) callback(response);
       break;
     }
     default:
@@ -213,45 +280,61 @@ void MercurySession::failAllPending() {
   Response response = {};
   response.fail = true;
 
-  // Fail all callbacks
-  for (auto& it : this->callbacks) {
-    it.second(response);
+  std::unordered_map<uint64_t, ResponseCallback> pendingCallbacks;
+  std::unordered_map<std::string, ResponseCallback> pendingSubscriptions;
+  std::unordered_map<uint32_t, AudioKeyCallback> pendingAudioKeys;
+  {
+    std::scoped_lock lock(callbacksMutex);
+    pendingCallbacks.swap(callbacks);
+    pendingSubscriptions.swap(subscriptions);
+    pendingAudioKeys.swap(audioKeyCallbacks);
   }
-
-  // Fail all subscriptions
-  for (auto& it : this->subscriptions) {
-    it.second(response);
+  for (auto& it : pendingCallbacks) {
+    try { if (it.second) it.second(response); } catch (...) {}
   }
-
-  // Remove references
-  this->subscriptions = {};
-  this->callbacks = {};
+  for (auto& it : pendingSubscriptions) {
+    try { if (it.second) it.second(response); } catch (...) {}
+  }
+  for (auto& it : pendingAudioKeys) {
+    try { if (it.second) it.second(false, {}); } catch (...) {}
+  }
 }
 
 MercurySession::Response MercurySession::decodeResponse(
     const std::vector<uint8_t>& data) {
   Response response = {};
   response.parts = {};
+  response.fail = true;
+  if (data.size() < 15) return response;
 
-  auto sequenceLength = ntohs(extract<uint16_t>(data, 0));
+  const auto sequenceLength = ntohs(extract<uint16_t>(data, 0));
+  if (sequenceLength != sizeof(uint64_t)) return response;
   response.sequenceId = hton64(extract<uint64_t>(data, 2));
 
-  auto partsNumber = ntohs(extract<uint16_t>(data, 11));
+  const auto partsNumber = ntohs(extract<uint16_t>(data, 11));
+  const auto headerSize = ntohs(extract<uint16_t>(data, 13));
+  if (partsNumber == 0 || headerSize > data.size() - 15) return response;
 
-  auto headerSize = ntohs(extract<uint16_t>(data, 13));
-  auto headerBytes =
-      std::vector<uint8_t>(data.begin() + 15, data.begin() + 15 + headerSize);
-
-  auto pos = 15 + headerSize;
+  const auto headerEnd = static_cast<size_t>(15) + headerSize;
+  std::vector<uint8_t> headerBytes(data.begin() + 15,
+                                   data.begin() + headerEnd);
+  size_t pos = headerEnd;
   while (pos < data.size()) {
-    auto partSize = ntohs(extract<uint16_t>(data, pos));
-
-    response.parts.push_back(std::vector<uint8_t>(
-        data.begin() + pos + 2, data.begin() + pos + 2 + partSize));
-    pos += 2 + partSize;
+    if (data.size() - pos < sizeof(uint16_t)) return response;
+    const auto partSize = ntohs(extract<uint16_t>(data, pos));
+    pos += sizeof(uint16_t);
+    if (partSize > data.size() - pos) return response;
+    response.parts.emplace_back(data.begin() + pos,
+                                data.begin() + pos + partSize);
+    pos += partSize;
   }
-
-  pbDecode(response.mercuryHeader, Header_fields, headerBytes);
+  if (response.parts.size() + 1 != partsNumber)
+    return response;
+  if (!pbDecode(response.mercuryHeader, Header_fields, headerBytes)) {
+    pb_release(Header_fields, &response.mercuryHeader);
+    response.mercuryHeader = {};
+    return response;
+  }
   response.fail = false;
 
   return response;
@@ -266,13 +349,20 @@ uint64_t MercurySession::executeSubscription(RequestType method,
   // make sure we are not reconnecting or stopped
   std::scoped_lock lock(connectingMutex);
   if (!isRunning) return 0;
+  if (payload.size() >= std::numeric_limits<uint16_t>::max())
+    throw std::length_error("Too many Spotify Mercury payload parts");
+  for (const auto& part : payload) {
+    if (part.size() > std::numeric_limits<uint16_t>::max())
+      throw std::length_error("Spotify Mercury payload part is too large");
+  }
 
   CSPOT_LOG(debug, "Executing Mercury Request, type %s",
-            RequestTypeMap[method].c_str());
+            RequestTypeMap.at(method).c_str());
 
   // Encode header
-  pbPutString(uri, tempMercuryHeader.uri);
-  pbPutString(RequestTypeMap[method], tempMercuryHeader.method);
+  pbPutString(uri, tempMercuryHeader.uri, sizeof tempMercuryHeader.uri);
+  pbPutString(RequestTypeMap.at(method), tempMercuryHeader.method,
+              sizeof tempMercuryHeader.method);
 
   tempMercuryHeader.has_method = true;
   tempMercuryHeader.has_uri = true;
@@ -283,14 +373,19 @@ uint64_t MercurySession::executeSubscription(RequestType method,
     method = RequestType::SEND;
   }
 
-  if (method == RequestType::SUB) {
-    this->subscriptions.insert({uri, subscription});
-  }
-
   auto headerBytes = pbEncode(Header_fields, &tempMercuryHeader);
+  if (headerBytes.size() > std::numeric_limits<uint16_t>::max())
+    throw std::length_error("Spotify Mercury header is too large");
 
-  this->callbacks.insert({sequenceId, callback});
-
+  size_t encodedSize = 15 + headerBytes.size();
+  if (encodedSize > std::numeric_limits<uint16_t>::max())
+    throw std::length_error("Spotify Mercury request exceeds packet limit");
+  for (const auto& part : payload) {
+    if (part.size() > std::numeric_limits<uint16_t>::max() - 2u ||
+        encodedSize > std::numeric_limits<uint16_t>::max() - 2u - part.size())
+      throw std::length_error("Spotify Mercury request exceeds packet limit");
+    encodedSize += 2 + part.size();
+  }
   // Structure: [Sequence size] [SequenceId] [0x1] [Payloads number]
   // [Header size] [Header] [Payloads (size + data)]
 
@@ -321,42 +416,59 @@ uint64_t MercurySession::executeSubscription(RequestType method,
                            payload[x].end());
   }
 
-  // Bump sequence id
-  this->sequenceId += 1;
+  if (sequenceIdBytes.size() > std::numeric_limits<uint16_t>::max())
+    throw std::length_error("Spotify Mercury request exceeds packet limit");
+
+  // Register before sending so a fast response cannot beat callback setup.
+  const uint64_t requestSequence = this->sequenceId++;
+  try {
+    std::scoped_lock callbackLock(callbacksMutex);
+    callbacks.insert_or_assign(requestSequence, callback);
+    if (method == RequestType::SUB)
+      subscriptions.insert_or_assign(uri, subscription);
+  } catch (...) {
+    std::scoped_lock callbackLock(callbacksMutex);
+    callbacks.erase(requestSequence);
+    throw;
+  }
 
   try {
     this->shanConn->sendPacket(
         static_cast<std::underlying_type<RequestType>::type>(method),
         sequenceIdBytes);
   } catch (...) {
-    // @TODO: handle disconnect
+    std::scoped_lock callbackLock(callbacksMutex);
+    callbacks.erase(requestSequence);
+    return 0;
   }
 
-  return this->sequenceId - 1;
+  return requestSequence;
 }
 
 uint32_t MercurySession::requestAudioKey(const std::vector<uint8_t>& trackId,
                                          const std::vector<uint8_t>& fileId,
                                          AudioKeyCallback audioCallback) {
-  auto buffer = fileId;
-
   // make sure we are not reconnecting or stopped
   std::scoped_lock lock(connectingMutex);
   if (!isRunning) return 0;
-  
-  // Store callback
-  this->audioKeyCallbacks.insert({this->audioKeySequence, audioCallback});
 
   // Structure: [FILEID] [TRACKID] [4 BYTES SEQUENCE ID] [0x00, 0x00]
+  const uint32_t requestSequence = this->audioKeySequence++;
+  auto buffer = fileId;
   buffer.insert(buffer.end(), trackId.begin(), trackId.end());
-  auto audioKeySequenceBuffer = pack<uint32_t>(htonl(this->audioKeySequence));
+  auto audioKeySequenceBuffer = pack<uint32_t>(htonl(requestSequence));
   buffer.insert(buffer.end(), audioKeySequenceBuffer.begin(),
                 audioKeySequenceBuffer.end());
   auto suffix = std::vector<uint8_t>({0x00, 0x00});
   buffer.insert(buffer.end(), suffix.begin(), suffix.end());
 
-  // Bump audio key sequence
-  this->audioKeySequence += 1;
+  if (buffer.size() > std::numeric_limits<uint16_t>::max()) return 0;
+
+  // Store callback only after all request-buffer allocations have succeeded.
+  {
+    std::scoped_lock callbackLock(callbacksMutex);
+    audioKeyCallbacks.insert_or_assign(requestSequence, audioCallback);
+  }
 
   // Used for broken connection detection
   // this->lastRequestTimestamp = timeProvider->getSyncedTimestamp();
@@ -364,7 +476,9 @@ uint32_t MercurySession::requestAudioKey(const std::vector<uint8_t>& trackId,
     this->shanConn->sendPacket(
         static_cast<uint8_t>(RequestType::AUDIO_KEY_REQUEST_COMMAND), buffer);
   } catch (...) {
-    // @TODO: Handle disconnect
+    std::scoped_lock callbackLock(callbacksMutex);
+    audioKeyCallbacks.erase(requestSequence);
+    return 0;
   }
-  return audioKeySequence - 1;
+  return requestSequence;
 }

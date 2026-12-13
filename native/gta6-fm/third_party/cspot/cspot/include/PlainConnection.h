@@ -9,6 +9,7 @@
 #include <unistd.h>  // for size_t
 #endif
 #include <cstdint>     // for uint8_t
+#include <atomic>
 #include <functional>  // for function
 #include <string>      // for string
 #include <vector>      // for vector
@@ -38,7 +39,7 @@ class PlainConnection {
   size_t writeBlock(const std::vector<uint8_t>& data);
 
  private:
-  int apSock;
+  std::atomic<int> apSock{-1};
 };
 }  // namespace cspot
 

@@ -2,8 +2,10 @@
 
 #include <stddef.h>  // for size_t
 #include <atomic>
+#include <cstdint>
 #include <deque>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <string_view>
 
@@ -25,13 +27,13 @@ class CDNAudioFile;
 // Used in got track info event
 struct TrackInfo {
   std::string name, album, artist, imageUrl, trackId;
-  uint32_t duration, number, discNumber;
+  uint32_t duration = 0, number = 0, discNumber = 0;
 
   void loadPbTrack(Track* pbTrack, const std::vector<uint8_t>& gid);
   void loadPbEpisode(Episode* pbEpisode, const std::vector<uint8_t>& gid);
 };
 
-class QueuedTrack {
+class QueuedTrack : public std::enable_shared_from_this<QueuedTrack> {
  public:
   QueuedTrack(TrackReference& ref, std::shared_ptr<cspot::Context> ctx,
               uint32_t requestedPosition = 0);
@@ -49,13 +51,13 @@ class QueuedTrack {
 
   std::shared_ptr<bell::WrappedSemaphore> loadedSemaphore;
 
-  State state = State::QUEUED;  // Current state of the track
+  std::atomic<State> state{State::QUEUED};  // Current state of the track
   TrackReference ref;           // Holds GID, URI and Context
   TrackInfo trackInfo;  // Full track information fetched from spotify, name etc
 
-  uint32_t requestedPosition;
+  std::atomic<uint32_t> requestedPosition{0};
   std::string identifier;
-  bool loading = false;
+  std::atomic<bool> loading{false};
   std::atomic <bool> abandonned = false;
 
   // Will return nullptr if the track is not ready
@@ -160,8 +162,9 @@ class TrackQueue : public bell::Task {
 
   int16_t currentTracksIndex = -1;
 
-  bool isRunning = false;
+  std::atomic<bool> isRunning{false};
 
+  void onTaskFailure() noexcept override;
   void processTrack(std::shared_ptr<QueuedTrack> track);
   bool queueNextTrack(int offset = 0, uint32_t positionMs = 0);
   bool skipTrackUnlocked(SkipDirection dir, bool expectNotify);

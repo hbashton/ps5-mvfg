@@ -1,6 +1,7 @@
 #include "TrackPlayer.h"
 
 #include <mutex>        // for mutex, scoped_lock
+#include <limits>
 #include <string>       // for string
 #include <type_traits>  // for remove_extent_t
 #include <vector>       // for vector, vector<>::value_type
@@ -32,20 +33,35 @@ using namespace cspot;
 
 static size_t vorbisReadCb(void* ptr, size_t size, size_t nmemb,
                            TrackPlayer* self) {
-  return self->_vorbisRead(ptr, size, nmemb);
+  try {
+    return self->_vorbisRead(ptr, size, nmemb);
+  } catch (...) {
+    return 0;
+  }
 }
 
 static int vorbisCloseCb(TrackPlayer* self) {
-  return self->_vorbisClose();
+  try {
+    return self->_vorbisClose();
+  } catch (...) {
+    return -1;
+  }
 }
 
 static int vorbisSeekCb(TrackPlayer* self, int64_t offset, int whence) {
-
-  return self->_vorbisSeek(offset, whence);
+  try {
+    return self->_vorbisSeek(offset, whence);
+  } catch (...) {
+    return -1;
+  }
 }
 
 static long vorbisTellCb(TrackPlayer* self) {
-  return self->_vorbisTell();
+  try {
+    return self->_vorbisTell();
+  } catch (...) {
+    return -1;
+  }
 }
 
 TrackPlayer::TrackPlayer(std::shared_ptr<cspot::Context> ctx,
@@ -69,22 +85,30 @@ TrackPlayer::TrackPlayer(std::shared_ptr<cspot::Context> ctx,
 }
 
 TrackPlayer::~TrackPlayer() {
-  isRunning = false;
-  resetState();
-  std::scoped_lock lock(runningMutex);
+  stop();
 }
 
 void TrackPlayer::start() {
-  if (!isRunning) {
-    isRunning = true;
-    startTask();
-  }
+  bool expected = false;
+  if (!isRunning.compare_exchange_strong(expected, true,
+                                         std::memory_order_acq_rel))
+    return;
+  if (!startTask()) isRunning.store(false, std::memory_order_release);
 }
 
 void TrackPlayer::stop() {
-  isRunning = false;
+  isRunning.store(false, std::memory_order_release);
   resetState();
-  std::scoped_lock lock(runningMutex);
+  {
+    std::scoped_lock lock(runningMutex);
+  }
+  waitTask();
+}
+
+void TrackPlayer::onTaskFailure() noexcept {
+  isRunning.store(false, std::memory_order_release);
+  currentSongPlaying.store(false, std::memory_order_release);
+  if (playbackSemaphore) playbackSemaphore->give();
 }
 
 void TrackPlayer::resetState(bool paused) {
@@ -126,9 +150,8 @@ void TrackPlayer::runTask() {
     }
 
     // Last track was interrupted, reset to default
-    if (pendingReset) {
+    if (pendingReset.exchange(false, std::memory_order_acq_rel)) {
       track = nullptr;
-      pendingReset = false;
       inFuture = false;
     }
 
@@ -177,90 +200,115 @@ void TrackPlayer::runTask() {
       std::scoped_lock lock(playbackMutex);
       try {
         currentTrackStream = track->getAudioFile();
+        if (!currentTrackStream) {
+          CSPOT_LOG(error, "Track became unavailable before stream open");
+          track->abandonned = true;
+          track->loading = false;
+          currentSongPlaying = false;
+          continue;
+        }
         currentTrackStream->openStream();
       } catch (const std::exception& e) {
         CSPOT_LOG(error, "Failed to open audio stream: %s", e.what());
+        track->abandonned = true;
+        track->loading = false;
+        currentTrackStream.reset();
         currentSongPlaying = false;
         continue;
       }
      
       if (pendingReset || !currentSongPlaying) {
+        currentTrackStream.reset();
         continue;
       }
 
       if (trackOffset == 0 && pendingSeekPositionMs == 0) {
-        this->trackLoaded(track, startPaused);
-        startPaused = false;
+        const bool paused = startPaused.exchange(false, std::memory_order_acq_rel);
+        this->trackLoaded(track, paused);
       }
 
       int32_t r =
           ov_open_callbacks(this, &vorbisFile, NULL, 0, vorbisCallbacks);
 
-      if (pendingSeekPositionMs > 0) {
-        track->requestedPosition = pendingSeekPositionMs;
-      }
-
-      if (track->requestedPosition > 0) {
-        VORBIS_SEEK(&vorbisFile, track->requestedPosition);
-      }
-
-      eof = false;
-      track->loading = true;
-
-      CSPOT_LOG(info, "Playing");
-
-      while (!eof && currentSongPlaying) {
-        // Execute seek if needed
+      if (r < 0) {
+        CSPOT_LOG(error, "Could not open Spotify Ogg stream (%d)", r);
+        track->abandonned = true;
+        track->loading = false;
+        currentTrackStream.reset();
+        currentSongPlaying = false;
+        eof = true;
+      } else {
         if (pendingSeekPositionMs > 0) {
-          uint32_t seekPosition = pendingSeekPositionMs;
-
-          // Reset the pending seek position
-          pendingSeekPositionMs = 0;
-
-          // Seek to the new position
-          VORBIS_SEEK(&vorbisFile, seekPosition);
+          track->requestedPosition = pendingSeekPositionMs;
         }
 
-        long ret = VORBIS_READ(&vorbisFile, (char*)&pcmBuffer[0],
-                               pcmBuffer.size(), &currentSection);
+        if (track->requestedPosition > 0) {
+          VORBIS_SEEK(&vorbisFile, track->requestedPosition);
+        }
 
-        if (ret == 0) {
-          CSPOT_LOG(info, "EOF");
-          // and done :)
-          eof = true;
-        } else if (ret < 0) {
-          CSPOT_LOG(error, "An error has occured in the stream %d", ret);
-          currentSongPlaying = false;
-        } else {
-          if (this->dataCallback != nullptr) {
-            auto toWrite = ret;
+        eof = false;
+        track->loading = true;
 
-            while (!eof && currentSongPlaying && !pendingReset && toWrite > 0) {
-              int written = 0;
-              {
-                std::scoped_lock dataOutLock(dataOutMutex);
-                // If reset happened during playback, return
-                if (!currentSongPlaying || pendingReset)
+        CSPOT_LOG(info, "Playing");
+
+        while (!eof && currentSongPlaying) {
+          // Execute seek if needed
+          const size_t pendingSeek =
+              pendingSeekPositionMs.exchange(0, std::memory_order_acq_rel);
+          if (pendingSeek > 0) {
+            const uint32_t seekPosition = static_cast<uint32_t>(pendingSeek);
+            // Seek to the new position
+            VORBIS_SEEK(&vorbisFile, seekPosition);
+          }
+
+          long ret = VORBIS_READ(&vorbisFile, (char*)&pcmBuffer[0],
+                                 pcmBuffer.size(), &currentSection);
+
+          if (ret == 0) {
+            CSPOT_LOG(info, "EOF");
+            // and done :)
+            eof = true;
+          } else if (ret < 0) {
+            CSPOT_LOG(error, "An error has occured in the stream %d", ret);
+            track->abandonned = true;
+            currentSongPlaying = false;
+            eof = true;
+          } else {
+            if (this->dataCallback != nullptr) {
+              std::size_t toWrite = static_cast<std::size_t>(ret);
+
+              while (!eof && currentSongPlaying && !pendingReset && toWrite > 0) {
+                std::size_t written = 0;
+                {
+                  std::scoped_lock dataOutLock(dataOutMutex);
+                  // If reset happened during playback, return
+                  if (!currentSongPlaying || pendingReset)
+                    break;
+
+                  written = dataCallback(
+                      pcmBuffer.data() + (static_cast<size_t>(ret) - toWrite),
+                      toWrite, track->identifier);
+                }
+                if (written == 0) BELL_SLEEP_MS(50);
+                if (written > toWrite) {
+                  CSPOT_LOG(error,
+                            "Audio callback returned an invalid byte count");
+                  currentSongPlaying = false;
                   break;
-
-                written = dataCallback(pcmBuffer.data() + (ret - toWrite),
-                                       toWrite, track->identifier);
+                }
+                toWrite -= written;
               }
-              if (written == 0) {
-                BELL_SLEEP_MS(50);
-              }
-              toWrite -= written;
             }
           }
         }
+        ov_clear(&vorbisFile);
+
+        CSPOT_LOG(info, "Playing done");
+
+        // always move back to LOADING (ensure proper seeking after last track has been loaded)
+        currentTrackStream = nullptr;
+        track->loading = false;
       }
-      ov_clear(&vorbisFile);
-
-      CSPOT_LOG(info, "Playing done");
-
-      // always move back to LOADING (ensure proper seeking after last track has been loaded)
-      currentTrackStream = nullptr;
-      track->loading = false;
     }
 
     if (eof) {
@@ -277,6 +325,8 @@ size_t TrackPlayer::_vorbisRead(void* ptr, size_t size, size_t nmemb) {
   if (this->currentTrackStream == nullptr) {
     return 0;
   }
+  if (size != 0 && nmemb > std::numeric_limits<size_t>::max() / size)
+    return 0;
   return this->currentTrackStream->readBytes((uint8_t*)ptr, nmemb * size);
 }
 

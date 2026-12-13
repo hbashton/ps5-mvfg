@@ -2,6 +2,8 @@
 #define BELL_TASK_H
 
 #include <atomic>
+#include <condition_variable>
+#include <mutex>
 #include <new>
 #include <string>
 
@@ -45,12 +47,22 @@ class Task {
     return failed.load(std::memory_order_acquire);
   }
 
+  void waitTask() noexcept {
+    if (finished.load(std::memory_order_acquire)) return;
+    std::unique_lock<std::mutex> lock(finishMutex);
+    finishCondition.wait(lock, [this] {
+      return finished.load(std::memory_order_acquire);
+    });
+  }
+
   bool startTask() {
+    if (!finished.exchange(false, std::memory_order_acq_rel)) return false;
+    failed.store(false, std::memory_order_release);
 #ifdef ESP_PLATFORM
     if (runOnPSRAM) {
       resources = new (std::nothrow) TaskResources_t{};
       if (!resources) {
-        failed.store(true, std::memory_order_release);
+        failStart();
         return false;
       }
       resources->xStack = (StackType_t*)heap_caps_malloc(
@@ -62,7 +74,7 @@ class Task {
         if (resources->xTaskBuffer) heap_caps_free(resources->xTaskBuffer);
         delete resources;
         resources = NULL;
-        failed.store(true, std::memory_order_release);
+        failStart();
         return false;
       }
       if (xTaskCreateStaticPinnedToCore(
@@ -73,7 +85,7 @@ class Task {
         heap_caps_free(resources->xTaskBuffer);
         delete resources;
         resources = NULL;
-        failed.store(true, std::memory_order_release);
+        failStart();
         return false;
       }
       return true;
@@ -91,34 +103,63 @@ class Task {
 #if _WIN32
     thread = CreateThread(NULL, stackSize,
                           (LPTHREAD_START_ROUTINE)taskEntryFunc, this, 0, NULL);
-    if (thread != NULL) return true;
-    failed.store(true, std::memory_order_release);
+    if (thread != NULL) {
+      CloseHandle(thread);
+      thread = NULL;
+      return true;
+    }
+    failStart();
     return false;
 #else
     pthread_attr_t attr;
-    pthread_attr_init(&attr);
+    if (pthread_attr_init(&attr) != 0) {
+      failStart();
+      return false;
+    }
 #ifdef BELL_TASK_MIN_STACK
     // stackSize values are tuned for ESP32; platforms whose default thread
     // stack is small (or unknown) set a floor, e.g. for tremor's allocas
-    pthread_attr_setstacksize(&attr, stackSize > BELL_TASK_MIN_STACK
-                                         ? stackSize
-                                         : BELL_TASK_MIN_STACK);
+    if (pthread_attr_setstacksize(&attr, stackSize > BELL_TASK_MIN_STACK
+                                              ? stackSize
+                                              : BELL_TASK_MIN_STACK) != 0) {
+      pthread_attr_destroy(&attr);
+      failStart();
+      return false;
+    }
 #endif
+    if (pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED) != 0) {
+      pthread_attr_destroy(&attr);
+      failStart();
+      return false;
+    }
     int ret = pthread_create(&thread, &attr, taskEntryFunc, this);
     pthread_attr_destroy(&attr);
-    if (!ret) {
-        pthread_detach(thread);
-        return true;
-    }
-    failed.store(true, std::memory_order_release);
+    if (!ret) return true;
+    failStart();
     return false;
 #endif
   }
 
  protected:
   virtual void runTask() = 0;
+  virtual void onTaskFailure() noexcept {}
 
  private:
+  void failStart() noexcept {
+    failed.store(true, std::memory_order_release);
+    finishTask();
+  }
+
+  void finishTask() noexcept {
+    {
+      // Pair the predicate update with waitTask's mutex so a notify cannot be
+      // lost between its predicate check and sleeping.
+      std::lock_guard<std::mutex> lock(finishMutex);
+      finished.store(true, std::memory_order_release);
+    }
+    finishCondition.notify_all();
+  }
+
   void runTaskSafely() noexcept {
     try {
       runTask();
@@ -126,10 +167,14 @@ class Task {
       // Detached service tasks must not let allocation or parser exceptions
       // escape into pthread/FreeRTOS entry points and terminate the process.
       failed.store(true, std::memory_order_release);
+      onTaskFailure();
     }
   }
 
   std::atomic<bool> failed{false};
+  std::atomic<bool> finished{true};
+  std::mutex finishMutex;
+  std::condition_variable finishCondition;
 
 #if _WIN32
   HANDLE thread;
@@ -147,6 +192,7 @@ class Task {
     Task* self = (Task*)This;
     TaskResources_t* resources = self->resources;
     self->runTaskSafely();
+    self->finishTask();
 
     // TCB are cleanup in IDLE task, so give it some time
     TimerHandle_t timer =
@@ -158,14 +204,21 @@ class Task {
                        delete resources;
                        xTimerDelete(xTimer, 0);
                      });
-    xTimerStart(timer, portMAX_DELAY);
+    // If the timer queue cannot accept cleanup without waiting, keep the
+    // allocation rather than blocking task shutdown or freeing a stack that
+    // the idle task may still be reclaiming.
+    if (timer != NULL && xTimerStart(timer, 0) != pdPASS) {
+      xTimerDelete(timer, 0);
+    }
 
     vTaskDelete(NULL);
   }
 #endif
 
   static void* taskEntryFunc(void* This) {
-    ((Task*)This)->runTaskSafely();
+    Task* self = (Task*)This;
+    self->runTaskSafely();
+    self->finishTask();
     return NULL;
   }
 };

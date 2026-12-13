@@ -3,6 +3,7 @@
 #include <algorithm>  // for copy
 #include <climits>    // for CHAR_BIT
 #include <random>     // for default_random_engine, independent_bits_en...
+#include <stdexcept>
 
 #include "NanoPBHelper.h"  // for pbPutString, pbEncode, pbDecode
 #include "pb.h"            // for pb_byte_t
@@ -31,8 +32,12 @@ AuthChallenges::~AuthChallenges() {
 std::vector<uint8_t> AuthChallenges::prepareAuthPacket(
     std::vector<uint8_t>& authData, int authType, const std::string& deviceId,
     const std::string& username) {
+  if (authData.size() > sizeof authRequest.login_credentials.auth_data.bytes)
+    throw std::length_error("Spotify login data exceeds its protobuf field");
+
   // prepare authentication request proto
-  pbPutString(username, authRequest.login_credentials.username);
+  pbPutString(username, authRequest.login_credentials.username,
+              sizeof authRequest.login_credentials.username);
 
   std::copy(authData.begin(), authData.end(),
             authRequest.login_credentials.auth_data.bytes);
@@ -43,11 +48,14 @@ std::vector<uint8_t> AuthChallenges::prepareAuthPacket(
   authRequest.system_info.os = Os_OS_UNKNOWN;
 
   auto infoStr = std::string("cspot-player");
-  pbPutString(infoStr, authRequest.system_info.system_information_string);
-  pbPutString(deviceId, authRequest.system_info.device_id);
+  pbPutString(infoStr, authRequest.system_info.system_information_string,
+              sizeof authRequest.system_info.system_information_string);
+  pbPutString(deviceId, authRequest.system_info.device_id,
+              sizeof authRequest.system_info.device_id);
 
   auto versionStr = std::string("cspot-1.1");
-  pbPutString(versionStr, authRequest.version_string);
+  pbPutString(versionStr, authRequest.version_string,
+              sizeof authRequest.version_string);
   authRequest.has_version_string = true;
 
   return pbEncode(ClientResponseEncrypted_fields, &authRequest);
@@ -55,11 +63,20 @@ std::vector<uint8_t> AuthChallenges::prepareAuthPacket(
 
 std::vector<uint8_t> AuthChallenges::solveApHello(
     std::vector<uint8_t>& helloPacket, std::vector<uint8_t>& data) {
+  if (data.size() < sizeof(uint32_t))
+    throw std::runtime_error("Truncated Spotify AP response");
   // Decode the response
   auto skipSize = std::vector<uint8_t>(data.begin() + 4, data.end());
 
   pb_release(APResponseMessage_fields, &apResponse);
-  pbDecode(apResponse, APResponseMessage_fields, skipSize);
+  if (!pbDecode(apResponse, APResponseMessage_fields, skipSize) ||
+      !apResponse.has_challenge ||
+      !apResponse.challenge.login_crypto_challenge.has_diffie_hellman ||
+      apResponse.challenge.login_crypto_challenge.diffie_hellman.gs.size != 96) {
+    pb_release(APResponseMessage_fields, &apResponse);
+    apResponse = {};
+    throw std::runtime_error("Malformed Spotify AP response");
+  }
 
   auto diffieKey = std::vector<uint8_t>(
       apResponse.challenge.login_crypto_challenge.diffie_hellman.gs,

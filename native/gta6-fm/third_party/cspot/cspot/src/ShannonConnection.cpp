@@ -1,6 +1,8 @@
 #include "ShannonConnection.h"
 
 #include <type_traits>  // for remove_extent_t
+#include <stdexcept>
+#include <limits>
 
 #include "BellLogger.h"       // for AbstractLogger
 #include "Logger.h"           // for CSPOT_LOG
@@ -82,6 +84,7 @@ cspot::Packet ShannonConnection::recvPacket() {
 
   if (mac != mac2) {
     CSPOT_LOG(error, "Shannon read: Mac doesn't match");
+    throw std::runtime_error("Spotify packet authentication failed");
   }
 
   // Update the nonce
@@ -97,6 +100,8 @@ cspot::Packet ShannonConnection::recvPacket() {
 
 std::vector<uint8_t> ShannonConnection::cipherPacket(
     uint8_t cmd, std::vector<uint8_t>& data) {
+  if (data.size() > std::numeric_limits<uint16_t>::max())
+    throw std::length_error("Spotify packet exceeds the protocol limit");
   // Generate packet structure, [Command] [Size] [Raw data]
   auto sizeRaw = pack<uint16_t>(htons(uint16_t(data.size())));
 

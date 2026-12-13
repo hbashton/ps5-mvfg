@@ -54,7 +54,7 @@ class MercurySession : public bell::Task, public cspot::Session {
     COUNTRY_CODE_RESPONSE = 0x1B,
   };
 
-  std::unordered_map<RequestType, std::string> RequestTypeMap = {
+  const std::unordered_map<RequestType, std::string> RequestTypeMap = {
       {RequestType::GET, "GET"},
       {RequestType::SEND, "SEND"},
       {RequestType::SUB, "SUB"},
@@ -62,6 +62,7 @@ class MercurySession : public bell::Task, public cspot::Session {
   };
 
   void handlePacket();
+  bool start();
 
   uint64_t executeSubscription(RequestType type, const std::string& uri,
                                ResponseCallback callback,
@@ -115,18 +116,23 @@ class MercurySession : public bell::Task, public cspot::Session {
   bell::Queue<cspot::Packet> packetQueue;
 
   void runTask() override;
+  void onTaskFailure() noexcept override;
   void reconnect();
 
   std::unordered_map<uint64_t, ResponseCallback> callbacks;
   std::unordered_map<std::string, ResponseCallback> subscriptions;
   std::unordered_map<uint32_t, AudioKeyCallback> audioKeyCallbacks;
+  // Request registration/removal can run on the track worker while responses
+  // and disconnect failures are dispatched on the provider worker.
+  std::mutex callbacksMutex;
 
   uint64_t sequenceId = 1;
   uint32_t audioKeySequence = 1;
 
   unsigned long long timestampDiff;
-  unsigned long long lastPingTimestamp = -1;
+  std::atomic<unsigned long long> lastPingTimestamp{0};
   std::string countryCode = "";
+  std::mutex countryCodeMutex;
 
   std::mutex isRunningMutex, connectingMutex;
   std::atomic<bool> isRunning = false;

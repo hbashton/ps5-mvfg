@@ -94,6 +94,7 @@ class TrackPlayer : bell::Task {
 
   std::mutex runningMutex;
 
+  void onTaskFailure() noexcept override;
   void runTask() override;
 };
 }  // namespace cspot

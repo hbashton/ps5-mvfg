@@ -35,6 +35,7 @@ SpircHandler::SpircHandler(std::shared_ptr<cspot::Context> ctx) {
 
   auto trackLoadedCallback = [this](std::shared_ptr<QueuedTrack> track,
                                     bool paused = false) {
+    std::lock_guard<std::recursive_mutex> frameLock(playbackState->frameMutex);
     playbackState->setPlaybackState(paused ? PlaybackState::State::Paused
                                            : PlaybackState::State::Playing);
     playbackState->updatePositionMs(track->requestedPosition);
@@ -66,8 +67,10 @@ void SpircHandler::subscribeToMercury() {
     this->ctx->config.countryCode = this->ctx->session->getCountryCode();
   };
   auto subscriptionLambda = [this](MercurySession::Response& res) {
-    if (res.fail)
+    if (res.fail || res.parts.empty()) {
+      CSPOT_LOG(error, "Ignoring empty Spotify subscription frame");
       return;
+    }
     CSPOT_LOG(debug, "Received subscription response");
 
     this->handleFrame(res.parts[0]);
@@ -88,7 +91,7 @@ bool SpircHandler::loadContext(const std::string& contextUri,
     return false;
   }
 
-  std::lock_guard<std::mutex> frameLock(playbackState->frameMutex);
+  std::lock_guard<std::recursive_mutex> frameLock(playbackState->frameMutex);
 
   auto& state = playbackState->innerFrame.state;
   char* newContextUri = static_cast<char*>(
@@ -103,8 +106,6 @@ bool SpircHandler::loadContext(const std::string& contextUri,
   this->trackPlayer->start();
 
   // The same state a Load frame leaves behind (see handleFrame).
-  // Note: remoteTracks is also rewritten by every frame decoded on the
-  // mercury thread; a frame arriving during these few lines can race this.
   playbackState->remoteTracks.clear();
   for (const auto& uri : trackUris) {
     TrackReference track;
@@ -130,11 +131,13 @@ bool SpircHandler::loadContext(const std::string& contextUri,
 }
 
 std::string SpircHandler::contextUri() {
+  std::lock_guard<std::recursive_mutex> frameLock(playbackState->frameMutex);
   const char* uri = playbackState->innerFrame.state.context_uri;
   return uri ? uri : "";
 }
 
 void SpircHandler::seekMs(uint32_t position) {
+  std::lock_guard<std::recursive_mutex> frameLock(playbackState->frameMutex);
   // The Seek frame's steps (handleFrame), started here.
   this->trackPlayer->seekMs(position);
   playbackState->updatePositionMs(position);
@@ -143,6 +146,7 @@ void SpircHandler::seekMs(uint32_t position) {
 }
 
 bool SpircHandler::jumpTo(uint32_t index) {
+  std::lock_guard<std::recursive_mutex> frameLock(playbackState->frameMutex);
   if (!trackQueue->jumpTo(index)) {
     return false;
   }
@@ -154,12 +158,13 @@ bool SpircHandler::jumpTo(uint32_t index) {
 }
 
 void SpircHandler::appendToContext(const std::vector<std::string>& trackUris) {
-  const char* context = playbackState->innerFrame.state.context_uri;
+  std::lock_guard<std::recursive_mutex> frameLock(playbackState->frameMutex);
+  const std::string context = contextUri();
   std::vector<TrackReference> tracks;
   for (const auto& uri : trackUris) {
     TrackReference track;
     track.uri = uri;
-    track.context = context ? context : "";
+    track.context = context;
     track.decodeURI();
     tracks.push_back(track);
   }
@@ -168,12 +173,14 @@ void SpircHandler::appendToContext(const std::vector<std::string>& trackUris) {
 }
 
 void SpircHandler::notifyAudioEnded() {
+  std::lock_guard<std::recursive_mutex> frameLock(playbackState->frameMutex);
   playbackState->updatePositionMs(0);
   notify();
   trackPlayer->resetState(true);
 }
 
 void SpircHandler::notifyAudioReachedPlayback(std::string_view identifier) {
+  std::lock_guard<std::recursive_mutex> frameLock(playbackState->frameMutex);
   std::shared_ptr<QueuedTrack> currentTrack;
 
   /* Validation and queue advancement happen as one atomic operation inside
@@ -203,6 +210,7 @@ void SpircHandler::notifyAudioReachedPlayback(std::string_view identifier) {
 }
 
 void SpircHandler::updatePositionMs(uint32_t position) {
+  std::lock_guard<std::recursive_mutex> frameLock(playbackState->frameMutex);
   playbackState->updatePositionMs(position);
   notify();
 }
@@ -215,10 +223,13 @@ void SpircHandler::disconnect() {
 }
 
 void SpircHandler::handleFrame(std::vector<uint8_t>& data) {
-  std::lock_guard<std::mutex> frameLock(playbackState->frameMutex);
+  std::unique_lock<std::recursive_mutex> frameLock(playbackState->frameMutex);
 
   // Decode received spirc frame
-  playbackState->decodeRemoteFrame(data);
+  if (!playbackState->decodeRemoteFrame(data)) {
+    CSPOT_LOG(error, "Ignoring malformed remote playback frame");
+    return;
+  }
 
   switch (playbackState->remoteFrame.typ) {
     case MessageType_kMessageTypeNotify: {
@@ -229,7 +240,7 @@ void SpircHandler::handleFrame(std::vector<uint8_t>& data) {
           playbackState->remoteFrame.device_state.is_active) {
         CSPOT_LOG(debug, "Another player took control, pausing playback");
         playbackState->setActive(false);
-
+        frameLock.unlock();
         this->trackPlayer->stop();
         sendEvent(EventType::DISC);
       }
@@ -330,6 +341,7 @@ void SpircHandler::handleFrame(std::vector<uint8_t>& data) {
 }
 
 void SpircHandler::setRemoteVolume(int volume) {
+  std::lock_guard<std::recursive_mutex> frameLock(playbackState->frameMutex);
   playbackState->setVolume(volume);
   notify();
 }
@@ -339,6 +351,7 @@ void SpircHandler::notify() {
 }
 
 bool SpircHandler::skipSong(TrackQueue::SkipDirection dir) {
+  std::lock_guard<std::recursive_mutex> frameLock(playbackState->frameMutex);
   bool skipped = trackQueue->skipTrack(dir);
 
   // Reset track state
@@ -376,6 +389,7 @@ void SpircHandler::setEventHandler(EventHandler handler) {
 }
 
 void SpircHandler::setPause(bool isPaused) {
+  std::lock_guard<std::recursive_mutex> frameLock(playbackState->frameMutex);
   if (isPaused) {
     CSPOT_LOG(debug, "External pause command");
     playbackState->setPlaybackState(PlaybackState::State::Paused);
@@ -389,6 +403,7 @@ void SpircHandler::setPause(bool isPaused) {
 }
 
 void SpircHandler::sendEvent(EventType type) {
+  if (!eventHandler) return;
   auto event = std::make_unique<Event>();
   event->eventType = type;
   event->data = {};
@@ -396,6 +411,7 @@ void SpircHandler::sendEvent(EventType type) {
 }
 
 void SpircHandler::sendEvent(EventType type, EventData data) {
+  if (!eventHandler) return;
   auto event = std::make_unique<Event>();
   event->eventType = type;
   event->data = data;

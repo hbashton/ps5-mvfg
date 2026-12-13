@@ -5,6 +5,7 @@
 #include <functional>   // for __base
 #include <memory>       // for shared_ptr, unique_ptr, make_unique
 #include <random>       // for default_random_engine, independent_bi...
+#include <stdexcept>
 #include <type_traits>  // for remove_extent_t
 #include <utility>      // for move
 
@@ -83,12 +84,19 @@ std::vector<uint8_t> Session::authenticate(std::shared_ptr<LoginBlob> blob) {
   auto packet = this->shanConn->recvPacket();
   switch (packet.command) {
     case AUTH_SUCCESSFUL_COMMAND: {
-      APWelcome welcome;
+      APWelcome welcome = {};
       CSPOT_LOG(debug, "Authorization successful");
-      pbDecode(welcome, APWelcome_fields, packet.data);
-      return std::vector<uint8_t>(welcome.reusable_auth_credentials.bytes,
-                                  welcome.reusable_auth_credentials.bytes +
-                                      welcome.reusable_auth_credentials.size);
+      if (!pbDecode(welcome, APWelcome_fields, packet.data) ||
+          welcome.reusable_auth_credentials.size == 0) {
+        pb_release(APWelcome_fields, &welcome);
+        throw std::runtime_error("Malformed Spotify welcome packet");
+      }
+      std::vector<uint8_t> credentials(
+          welcome.reusable_auth_credentials.bytes,
+          welcome.reusable_auth_credentials.bytes +
+              welcome.reusable_auth_credentials.size);
+      pb_release(APWelcome_fields, &welcome);
+      return credentials;
       break;
     }
     case AUTH_DECLINED_COMMAND: {

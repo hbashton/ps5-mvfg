@@ -55,12 +55,13 @@ constexpr const char *kSpclient = "https://spclient.wg.spotify.com/";
 
 enum class CommandType : std::uint32_t {
     menu_open, refresh, retry_pairing, load_context, favorite, active,
-    pause, next, previous, shuffle
+    pause, next, previous, shuffle, track_reached
 };
 
 struct Command {
     CommandType type{};
     std::int32_t arg = 0;
+    std::uint32_t generation = 0;
     char uri[SPOTIFY_URI_BYTES]{};
 };
 
@@ -171,14 +172,18 @@ std::string leaf_name(const std::string &uri) {
 
 class Provider {
 public:
+    ~Provider() { shutdown(); }
+
     void external_log(const char *message) { log(message); }
 
     int start(const char *dir, spotify_provider_log_fn logger) {
+        std::lock_guard<std::mutex> lifecycle_guard(lifecycle_lock_);
         try {
             if (running_.load(std::memory_order_acquire)) return 0;
             if (worker_.joinable()) worker_.join();
             data_dir_ = dir && dir[0] ? dir : "/data/gta6-fm";
-            logger_ = logger;
+            logger_.store(logger, std::memory_order_release);
+            generation_.fetch_add(1u, std::memory_order_acq_rel);
             running_.store(true, std::memory_order_release);
             worker_ = std::thread(&Provider::run, this);
         } catch (...) {
@@ -189,6 +194,7 @@ public:
     }
 
     void shutdown() {
+        std::lock_guard<std::mutex> lifecycle_guard(lifecycle_lock_);
         running_.store(false, std::memory_order_release);
         ring_.set_active(false);
         ring_.flush();
@@ -199,11 +205,24 @@ public:
         Command command{};
         command.type = type;
         command.arg = arg;
+        command.generation = generation_.load(std::memory_order_acquire);
+        if (!running_.load(std::memory_order_acquire)) return false;
         if (uri) {
             const std::size_t n = std::strlen(uri);
             if (!n || n >= sizeof(command.uri)) return false;
             std::memcpy(command.uri, uri, n);
         }
+        return commands_.push(command);
+    }
+
+    bool enqueue_track_reached(std::string_view identifier) noexcept {
+        if (identifier.empty() || identifier.size() >= SPOTIFY_URI_BYTES ||
+            !running_.load(std::memory_order_acquire))
+            return false;
+        Command command{};
+        command.type = CommandType::track_reached;
+        command.generation = generation_.load(std::memory_order_acquire);
+        std::memcpy(command.uri, identifier.data(), identifier.size());
         return commands_.push(command);
     }
 
@@ -279,7 +298,8 @@ private:
     };
 
     void log(const char *message) {
-        if (logger_) logger_(message);
+        const auto logger = logger_.load(std::memory_order_acquire);
+        if (logger) logger(message);
     }
 
     void set_status(std::uint32_t status, const std::string &detail) {
@@ -679,14 +699,47 @@ private:
                 reauthorize("Spotify rejected the saved login; pair this PS5 again");
                 return;
             }
+            if (!context->session->start())
+                throw std::runtime_error("Could not start Spotify session worker");
             const std::string saved = context->getCredentialsJson();
             if (!save_login(saved)) log("Could not save refreshed Spotify credentials");
 
             handler = std::make_shared<cspot::SpircHandler>(context);
             handler->getTrackPlayer()->setDataCallback(
-                [this](std::uint8_t *data, std::size_t bytes, std::string_view) -> std::size_t {
-                    if (bytes % 4 != 0) return 0;
-                    return ring_.push(data, bytes / 4) ? bytes : 0;
+                [this](std::uint8_t *data, std::size_t bytes,
+                       std::string_view identifier) -> std::size_t {
+                    if (bytes % 4 != 0) {
+                        set_status(SPOTIFY_STATUS_ERROR,
+                            "Spotify decoder returned a non-stereo PCM block");
+                        return bytes; // drop malformed output instead of pinning the decoder loop
+                    }
+                    thread_local std::array<char, SPOTIFY_URI_BYTES> current_track{};
+                    thread_local std::size_t current_track_size = 0;
+                    thread_local std::array<char, SPOTIFY_URI_BYTES> notified_track{};
+                    thread_local std::size_t notified_track_size = 0;
+                    const bool valid_id = !identifier.empty() &&
+                        identifier.size() < current_track.size();
+                    const bool new_track = valid_id &&
+                        (current_track_size != identifier.size() ||
+                         std::memcmp(current_track.data(), identifier.data(), identifier.size()) != 0);
+                    if (new_track) {
+                        /* Do not let queued tail samples from the old track be
+                           relabeled after metadata changes. */
+                        ring_.flush();
+                        std::memcpy(current_track.data(), identifier.data(), identifier.size());
+                        current_track[identifier.size()] = '\0';
+                        current_track_size = identifier.size();
+                    }
+                    if (!ring_.push(data, bytes / 4)) return 0;
+                    const bool needs_notify = valid_id &&
+                        (notified_track_size != identifier.size() ||
+                         std::memcmp(notified_track.data(), identifier.data(), identifier.size()) != 0);
+                    if (needs_notify && enqueue_track_reached(identifier)) {
+                        std::memcpy(notified_track.data(), identifier.data(), identifier.size());
+                        notified_track[identifier.size()] = '\0';
+                        notified_track_size = identifier.size();
+                    }
+                    return bytes;
                 });
             handler->setEventHandler([this](std::unique_ptr<cspot::SpircHandler::Event> event) {
                 if (!event) return;
@@ -715,7 +768,6 @@ private:
                     break;
                 }
             });
-            context->session->startTask();
             handler->setPause(true);
             ctx_ = std::move(context);
             handler_ = std::move(handler);
@@ -967,6 +1019,9 @@ private:
         case CommandType::shuffle:
             if (shuffle_ != (command.arg != 0)) load_context(context_uri_, command.arg != 0, false);
             break;
+        case CommandType::track_reached:
+            if (handler_) handler_->notifyAudioReachedPlayback(command.uri);
+            break;
         }
     }
 
@@ -1002,7 +1057,10 @@ private:
 
         while (running_.load(std::memory_order_acquire)) {
             Command command{};
-            while (commands_.pop(command)) process(command);
+            while (commands_.pop(command)) {
+                if (command.generation == generation_.load(std::memory_order_acquire))
+                    process(command);
+            }
             apply_transport_state();
 
             const int remote_pause = remote_pause_event_.exchange(-1, std::memory_order_acq_rel);
@@ -1067,8 +1125,9 @@ private:
     }
 
     std::string data_dir_;
-    spotify_provider_log_fn logger_ = nullptr;
+    std::atomic<spotify_provider_log_fn> logger_{nullptr};
     std::atomic<bool> running_{false};
+    std::atomic<std::uint32_t> generation_{0};
     std::atomic<bool> desired_paused_{true};
     std::atomic<bool> desired_active_{false};
     std::atomic<bool> desired_shuffle_{false};
@@ -1079,6 +1138,7 @@ private:
     CommandRing commands_;
     PcmBlockRing ring_;
     std::thread worker_;
+    std::mutex lifecycle_lock_;
     std::mutex state_lock_;
     spotify_provider_snapshot state_{};
     std::unique_ptr<Pairing> pairing_;

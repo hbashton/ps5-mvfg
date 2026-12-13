@@ -1,6 +1,7 @@
 #pragma once
 
 #include <stdint.h>  // for uint8_t
+#include <stddef.h>
 #include <stdio.h>   // for printf
 #include <string>    // for string
 #include <vector>    // for vector
@@ -13,7 +14,7 @@ std::vector<uint8_t> pbEncode(const pb_msgdesc_t* fields,
 
 pb_bytes_array_t* vectorToPbArray(const std::vector<uint8_t>& vectorToPack);
 
-void packString(char*& dst, std::string stringToPack);
+void packString(char*& dst, const std::string& stringToPack);
 
 std::vector<uint8_t> pbArrayToVector(pb_bytes_array_t* pbArray);
 
@@ -22,7 +23,7 @@ T pbDecode(const pb_msgdesc_t* fields, std::vector<uint8_t>& data) {
 
   T result = {};
   // Create stream
-  pb_istream_t stream = pb_istream_from_buffer(&data[0], data.size());
+  pb_istream_t stream = pb_istream_from_buffer(data.data(), data.size());
 
   // Decode the message
   if (pb_decode(&stream, fields, &result) == false) {
@@ -33,19 +34,22 @@ T pbDecode(const pb_msgdesc_t* fields, std::vector<uint8_t>& data) {
 }
 
 template <typename T>
-void pbDecode(T& result, const pb_msgdesc_t* fields,
-              std::vector<uint8_t>& data) {
+bool pbDecode(T& result, const pb_msgdesc_t* fields,
+              const std::vector<uint8_t>& data) {
   // Create stream
-  pb_istream_t stream = pb_istream_from_buffer(&data[0], data.size());
+  pb_istream_t stream = pb_istream_from_buffer(data.data(), data.size());
 
   // Decode the message
   if (pb_decode(&stream, fields, &result) == false) {
     printf("Decode failed: %s\n", PB_GET_ERROR(&stream));
+    return false;
   }
+  return true;
 }
 
-void pbPutString(const std::string& stringToPack, char* dst);
-void pbPutCharArray(const char* stringToPack, char* dst);
-void pbPutBytes(const std::vector<uint8_t>& data, pb_bytes_array_t& dst);
+void pbPutString(const std::string& stringToPack, char* dst, size_t capacity);
+void pbPutCharArray(const char* stringToPack, char* dst, size_t capacity);
+void pbPutBytes(const std::vector<uint8_t>& data, pb_bytes_array_t& dst,
+                size_t capacity);
 
 const char* pb_encode_to_string(const pb_msgdesc_t* fields, const void* data);

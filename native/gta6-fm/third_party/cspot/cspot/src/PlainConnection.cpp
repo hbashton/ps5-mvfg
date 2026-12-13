@@ -34,7 +34,7 @@ static int getErrno() {
 }
 
 PlainConnection::PlainConnection() {
-  this->apSock = -1;
+  this->apSock.store(-1, std::memory_order_relaxed);
 };
 
 PlainConnection::~PlainConnection() {
@@ -42,10 +42,14 @@ PlainConnection::~PlainConnection() {
 };
 
 void PlainConnection::connect(const std::string& apAddress) {
-  struct addrinfo h, *airoot, *ai;
-  std::string hostname = apAddress.substr(0, apAddress.find(":"));
-  std::string portStr =
-      apAddress.substr(apAddress.find(":") + 1, apAddress.size());
+  struct addrinfo h, *airoot = nullptr, *ai;
+  const auto separator = apAddress.find(":");
+  if (separator == std::string::npos || separator == 0 ||
+      separator + 1 >= apAddress.size())
+    throw std::runtime_error("Invalid Spotify access point address");
+  close();
+  std::string hostname = apAddress.substr(0, separator);
+  std::string portStr = apAddress.substr(separator + 1);
   memset(&h, 0, sizeof(h));
   h.ai_family = AF_INET;
   h.ai_socktype = SOCK_STREAM;
@@ -54,18 +58,21 @@ void PlainConnection::connect(const std::string& apAddress) {
   // Lookup host
   if (getaddrinfo(hostname.c_str(), portStr.c_str(), &h, &airoot)) {
     CSPOT_LOG(error, "getaddrinfo failed");
+    throw std::runtime_error("Could not resolve Spotify access point");
   }
 
   // find the right ai, connect to server
+  bool connected = false;
   for (ai = airoot; ai; ai = ai->ai_next) {
     if (ai->ai_family != AF_INET && ai->ai_family != AF_INET6)
       continue;
 
-    this->apSock = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
-    if (this->apSock < 0)
+    const int sock = static_cast<int>(
+        socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol));
+    if (sock < 0)
       continue;
 
-    if (::connect(this->apSock, (struct sockaddr*)ai->ai_addr,
+    if (::connect(sock, (struct sockaddr*)ai->ai_addr,
                   ai->ai_addrlen) != -1) {
 #ifdef _WIN32
       uint32_t tv = 3000;
@@ -74,30 +81,37 @@ void PlainConnection::connect(const std::string& apAddress) {
       tv.tv_sec = 3;
       tv.tv_usec = 0;
 #endif
-      setsockopt(this->apSock, SOL_SOCKET, SO_RCVTIMEO, (const char*)&tv,
+      setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, (const char*)&tv,
                  sizeof tv);
-      setsockopt(this->apSock, SOL_SOCKET, SO_SNDTIMEO, (const char*)&tv,
+      setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, (const char*)&tv,
                  sizeof tv);
+#ifdef SO_NOSIGPIPE
+      int noSigPipe = 1;
+      setsockopt(sock, SOL_SOCKET, SO_NOSIGPIPE, (const char*)&noSigPipe,
+                 sizeof noSigPipe);
+#endif
 
       int flag = 1;
-      setsockopt(this->apSock, /* socket affected */
+      setsockopt(sock, /* socket affected */
                  IPPROTO_TCP,  /* set option at TCP level */
                  TCP_NODELAY,  /* name of option */
                  (char*)&flag, /* the cast is historical cruft */
                  sizeof(int)); /* length of option value */
+      this->apSock.store(sock, std::memory_order_release);
+      connected = true;
       break;
     }
 
 #ifdef _WIN32
-    closesocket(this->apSock);
+    closesocket(sock);
 #else
-    ::close(this->apSock);
+    ::close(sock);
 #endif
-    apSock = -1;
-    throw std::runtime_error("Can't connect to spotify servers");
   }
 
   freeaddrinfo(airoot);
+  if (!connected)
+    throw std::runtime_error("Can't connect to Spotify servers");
   CSPOT_LOG(debug, "Connected to spotify server");
 }
 
@@ -106,6 +120,9 @@ std::vector<uint8_t> PlainConnection::recvPacket() {
   std::vector<uint8_t> packetBuffer(4);
   readBlock(packetBuffer.data(), 4);
   uint32_t packetSize = ntohl(extract<uint32_t>(packetBuffer, 0));
+  constexpr uint32_t kMaxPlainPacket = 8u * 1024u * 1024u;
+  if (packetSize < sizeof(uint32_t) || packetSize > kMaxPlainPacket)
+    throw std::runtime_error("Invalid Spotify packet length");
 
   packetBuffer.resize(packetSize, 0);
 
@@ -134,9 +151,13 @@ std::vector<uint8_t> PlainConnection::sendPrefixPacket(
 void PlainConnection::readBlock(const uint8_t* dst, size_t size) {
   ssize_t n, idx = 0;
   int retries = 0;
+  const int sock = apSock.load(std::memory_order_acquire);
+  if (sock < 0) throw std::runtime_error("Spotify connection is closed");
 
   while (idx < size) {
-    if ((n = recv(this->apSock, (char*)&dst[idx], size - idx, 0)) <= 0) {
+    n = recv(sock, (char*)&dst[idx], size - idx, 0);
+    if (n == 0) throw std::runtime_error("Spotify connection closed by peer");
+    if (n < 0) {
       switch (getErrno()) {
         case EAGAIN:
         case ETIMEDOUT:
@@ -162,10 +183,19 @@ size_t PlainConnection::writeBlock(const std::vector<uint8_t>& data) {
   ssize_t n;
 
   int retries = 0;
+  const int sock = apSock.load(std::memory_order_acquire);
+  if (sock < 0) throw std::runtime_error("Spotify connection is closed");
 
   while (idx < data.size()) {
-    if ((n = send(this->apSock, (char*)&data[idx],
-                  data.size() - idx < 64 ? data.size() - idx : 64, 0)) <= 0) {
+#ifdef MSG_NOSIGNAL
+    constexpr int sendFlags = MSG_NOSIGNAL;
+#else
+    constexpr int sendFlags = 0;
+#endif
+    n = send(sock, (char*)&data[idx],
+             data.size() - idx < 64 ? data.size() - idx : 64, sendFlags);
+    if (n == 0) throw std::runtime_error("Spotify connection closed while sending");
+    if (n < 0) {
       switch (getErrno()) {
         case EAGAIN:
         case ETIMEDOUT:
@@ -188,15 +218,14 @@ size_t PlainConnection::writeBlock(const std::vector<uint8_t>& data) {
 }
 
 void PlainConnection::close() {
-  if (this->apSock < 0)
-    return;
+  const int sock = apSock.exchange(-1, std::memory_order_acq_rel);
+  if (sock < 0) return;
 
   CSPOT_LOG(info, "Closing socket...");
-  shutdown(this->apSock, SHUT_RDWR);
+  shutdown(sock, SHUT_RDWR);
 #ifdef _WIN32
-  closesocket(this->apSock);
+  closesocket(sock);
 #else
-  ::close(this->apSock);
+  ::close(sock);
 #endif
-  this->apSock = -1;
 }
