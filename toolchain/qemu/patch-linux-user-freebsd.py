@@ -30,3 +30,27 @@ replace_once(
     "  if target.endswith('linux-user')\n    if host_os != 'linux'\n",
     "  if target.endswith('linux-user')\n    if host_os not in ['linux', 'freebsd']\n",
 )
+replace_once(
+    source_dir,
+    "linux-user/syscall_defs.h",
+    "abi_long     __unused[3];",
+    "abi_long     unused_padding[3];",
+)
+replace_once(
+    source_dir,
+    "linux-user/syscall_defs.h",
+    "abi_long        __unused[3];",
+    "abi_long        unused_padding[3];",
+)
+replace_once(
+    source_dir,
+    "linux-user/syscall_defs.h",
+    "abi_ulong  __unused[3];",
+    "abi_ulong  unused_padding[3];",
+)
+replace_once(
+    source_dir,
+    "linux-user/syscall_defs.h",
+    "abi_uint __unused[2];",
+    "abi_uint unused_padding[2];",
+)
