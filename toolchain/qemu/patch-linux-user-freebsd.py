@@ -462,8 +462,6 @@ static pid_t qemu_freebsd_dir_cache_fork_parent_pid;
 static void qemu_freebsd_dir_cache_clear_locked(size_t slot);
 static bool qemu_freebsd_dir_cache_lock(void);
 static bool qemu_freebsd_dir_cache_shared;
-bool qemu_freebsd_dir_cache_fork_start(void);
-void qemu_freebsd_dir_cache_fork_end(pid_t pid);
 
 /* Forked guest processes must share unread host dirents and serialize updates.
  * Create the shared state before QEMU starts guest code. The adapter refuses
@@ -1472,6 +1470,16 @@ _syscall2(int, sys_getcwd1, char *, buf, size_t, size)
         "linux-user/user-internals.h",
         "void fork_start(void);",
         "bool fork_start(void);",
+    )
+    replace_once(
+        root,
+        "linux-user/user-internals.h",
+        "void fork_end(pid_t pid);",
+        """void fork_end(pid_t pid);
+#ifdef CONFIG_FREEBSD
+bool qemu_freebsd_dir_cache_fork_start(void);
+void qemu_freebsd_dir_cache_fork_end(pid_t pid);
+#endif""",
     )
     replace_once(
         root,
