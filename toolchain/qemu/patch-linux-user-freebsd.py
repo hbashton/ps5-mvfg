@@ -147,6 +147,50 @@ static int personality(unsigned long persona) { (void)persona; return 0; }
 replace_once(
     source_dir,
     "linux-user/syscall.c",
+    "#ifndef CLONE_IO\n#define CLONE_IO                0x80000000      /* Clone io context */\n#endif",
+    """#ifdef CONFIG_FREEBSD
+/* Linux clone flags are guest ABI values and are absent from FreeBSD headers. */
+#ifndef CLONE_VM
+#define CLONE_VM                0x00000100
+#define CLONE_FS                0x00000200
+#define CLONE_FILES             0x00000400
+#define CLONE_SIGHAND           0x00000800
+#define CLONE_VFORK             0x00004000
+#define CLONE_PARENT            0x00008000
+#define CLONE_THREAD            0x00010000
+#define CLONE_SYSVSEM           0x00040000
+#define CLONE_SETTLS            0x00080000
+#define CLONE_PARENT_SETTID     0x00100000
+#define CLONE_CHILD_CLEARTID    0x00200000
+#define CLONE_DETACHED          0x00400000
+#define CLONE_CHILD_SETTID      0x01000000
+#endif
+#endif
+#ifndef CLONE_IO
+#define CLONE_IO                0x80000000      /* Clone io context */
+#endif""",
+)
+replace_once(
+    source_dir,
+    "linux-user/ioctls.h",
+    "#ifdef HAVE_SYS_KCOV_H\n  IOCTL(KCOV_ENABLE, 0, TYPE_NULL)",
+    "#if defined(HAVE_SYS_KCOV_H) && !defined(CONFIG_FREEBSD)\n  IOCTL(KCOV_ENABLE, 0, TYPE_NULL)",
+)
+replace_once(
+    source_dir,
+    "linux-user/syscall.c",
+    "prctl(PR_GET_PDEATHSIG, &deathsig,",
+    "prctl(PR_GET_PDEATHSIG, (unsigned long)(uintptr_t)&deathsig,",
+)
+replace_once(
+    source_dir,
+    "linux-user/syscall.c",
+    "prctl(PR_GET_CHILD_SUBREAPER, &val,",
+    "prctl(PR_GET_CHILD_SUBREAPER, (unsigned long)(uintptr_t)&val,",
+)
+replace_once(
+    source_dir,
+    "linux-user/syscall.c",
     "#include <sys/prctl.h>",
     """#ifdef CONFIG_FREEBSD
 /* Linux prctl request numbers used by the guest syscall translator. */
