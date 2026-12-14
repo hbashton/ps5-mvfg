@@ -9,7 +9,13 @@ OLD = "#include <sys/inotify.h>"
 NEW = """#ifdef CONFIG_LINUX
 #include <sys/inotify.h>
 #else
-#include <linux/inotify.h>
+struct inotify_event {
+    int32_t wd;
+    uint32_t mask;
+    uint32_t cookie;
+    uint32_t len;
+    char name[];
+};
 #endif
 /* QEMU_PS5_INOTIFY_UAPI_TYPES */"""
 

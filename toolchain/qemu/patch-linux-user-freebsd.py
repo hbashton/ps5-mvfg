@@ -1349,17 +1349,6 @@ replace_once(
 )
 replace_once(
     source_dir,
-    "linux-user/fd-trans.c",
-    "#include <linux/netlink.h>",
-    """#ifdef CONFIG_FREEBSD
-/* FreeBSD supplies a compatible host netlink ABI; Linux UAPI redeclares it. */
-#include <netlink/netlink.h>
-#else
-#include <linux/netlink.h>
-#endif""",
-)
-replace_once(
-    source_dir,
     "linux-user/mmap.c",
     """    if (flags & MAP_ANONYMOUS) {
         page_flags |= PAGE_ANON;
