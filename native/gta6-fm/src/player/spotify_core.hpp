@@ -190,6 +190,11 @@ constexpr PcmReadiness pcm_readiness(bool connected, bool formatted,
     return gate_open ? PcmReadiness::Ready : PcmReadiness::GateClosed;
 }
 
+inline constexpr bool track_change_request_complete(bool item_changed,
+                                                     bool explicit_track_event) noexcept {
+    return item_changed || explicit_track_event;
+}
+
 /* Tracks phone pause separately from game policy. Soloist reports state, but
    does not correlate an event to the command that caused it. Keep system
    pause/resume requests in flight until a matching playback state arrives so

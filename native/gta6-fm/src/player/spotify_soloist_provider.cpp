@@ -821,7 +821,7 @@ private:
             if (changed) ++state_.audio_revision;
         }
         if (changed) ring_.flush();
-        if (changed || explicit_track_event)
+        if (track_change_request_complete(changed, explicit_track_event))
             awaiting_track_change_.store(false, std::memory_order_release);
         apply_ring_gate();
     }
@@ -981,7 +981,10 @@ private:
         if (item != message.end() && item->is_object()) {
             const std::string name = entity_name(*item);
             const std::string artist = track_artist(*item);
-            set_track(name, artist, get_text(*item, "uri"), true);
+            /* A state snapshot can still describe the old item while a
+               Next/Previous or context request is in flight. Only an item
+               change or the dedicated track_changed event may reopen audio. */
+            set_track(name, artist, get_text(*item, "uri"));
         }
         try {
             const auto options = message.at("options");

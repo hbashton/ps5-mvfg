@@ -189,6 +189,12 @@ static void pcm_readiness_requires_format_samples_and_open_game_gate() {
     assert(pcm_readiness(true, true, true, true) == PcmReadiness::Ready);
 }
 
+static void stale_playback_snapshot_does_not_acknowledge_track_request() {
+    assert(!track_change_request_complete(false, false));
+    assert(track_change_request_complete(true, false));
+    assert(track_change_request_complete(false, true));
+}
+
 static void premium_policy_never_selects_free_fallbacks() {
     constexpr std::uint32_t kOgg96 = 0;
     constexpr std::uint32_t kOgg320 = 2;
@@ -293,6 +299,7 @@ int main() {
     soloist_context_repeat_disables_track_repeat_first();
     expiry_and_disconnect_states_are_explicit();
     pcm_readiness_requires_format_samples_and_open_game_gate();
+    stale_playback_snapshot_does_not_acknowledge_track_request();
     premium_policy_never_selects_free_fallbacks();
     soloist_wire_handles_fragmented_format_and_pcm();
     soloist_wire_rejects_oversized_or_unframed_audio();
