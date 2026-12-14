@@ -19,7 +19,9 @@
 #include <cerrno>
 #include <chrono>
 #include <cstdio>
+#include <cstdint>
 #include <cstring>
+#include <dirent.h>
 #include <fcntl.h>
 #include <mutex>
 #include <string>
@@ -32,6 +34,7 @@
 #include <poll.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/un.h>
 #include <unistd.h>
 
 namespace gta6fm::spotify {
@@ -47,7 +50,14 @@ constexpr std::size_t kMaxWsMessage = 64 * 1024;
 constexpr std::size_t kSocketReadBytes = 4096;
 constexpr std::uint16_t kSoloistWsPort = 49327;
 constexpr std::uint16_t kSoloistPcmPort = 49328;
+constexpr char kQemuElfPath[] = "/data/gta6-fm/spotify/qemu-x86_64-ps5.elf";
+constexpr char kRuntimeModePath[] = "/data/gta6-fm/spotify/auth/runtime-mode";
+constexpr char kSoloistApiKeyPath[] = "/data/gta6-fm/spotify/auth/soloist-api-key";
+constexpr char kPipewireSocketPath[] = "/data/gta6-fm/spotify/auth/run/pipewire-0";
+constexpr char kSoloistDataPath[] = "/data/gta6-fm/spotify/auth/session";
+constexpr std::uint64_t kQemuElfMaxBytes = 96u * 1024u * 1024u;
 constexpr auto kSocketPollMs = 100;
+constexpr auto kLoaderTransferTimeout = std::chrono::seconds(30);
 
 enum class CommandType : std::uint32_t {
     menu_open,
@@ -195,6 +205,339 @@ void sleep_briefly(const std::atomic<bool> &running, unsigned milliseconds) {
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
 }
 
+bool ensure_private_directory(const std::string &path) noexcept {
+    if (::mkdir(path.c_str(), 0700) != 0 && errno != EEXIST) return false;
+    struct stat info{};
+    const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0) return false;
+    const bool ok = ::fstat(fd, &info) == 0 && S_ISDIR(info.st_mode) &&
+                    ::fchmod(fd, 0700) == 0;
+    ::close(fd);
+    return ok;
+}
+
+enum class PipewireSocketState { ready, absent, stale, error };
+
+PipewireSocketState pipewire_socket_state() noexcept {
+    int fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) return PipewireSocketState::error;
+    sockaddr_un address{};
+    address.sun_family = AF_UNIX;
+    const std::size_t path_length = std::strlen(kPipewireSocketPath);
+    if (path_length >= sizeof(address.sun_path)) {
+        ::close(fd);
+        return PipewireSocketState::error;
+    }
+    std::memcpy(address.sun_path, kPipewireSocketPath, path_length + 1);
+    const bool connected = ::connect(fd, reinterpret_cast<sockaddr *>(&address),
+                                     sizeof(address)) == 0;
+    const int connect_error = errno;
+    ::close(fd);
+    if (connected) return PipewireSocketState::ready;
+    if (connect_error == ENOENT) return PipewireSocketState::absent;
+    if (connect_error == ECONNREFUSED) return PipewireSocketState::stale;
+    return PipewireSocketState::error;
+}
+
+bool write_runtime_mode(const char *mode) noexcept {
+    if (!mode || (std::strcmp(mode, "pipewire") != 0 &&
+                  std::strcmp(mode, "soloist") != 0)) return false;
+    int fd = ::open(kRuntimeModePath,
+        O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (fd < 0) return false;
+    struct stat info{};
+    bool ok = ::fstat(fd, &info) == 0 && S_ISREG(info.st_mode) &&
+              ::fchmod(fd, 0600) == 0;
+    const std::size_t length = std::strlen(mode);
+    std::size_t offset = 0;
+    while (ok && offset < length) {
+        const ssize_t written = ::write(fd, mode + offset, length - offset);
+        if (written < 0 && errno == EINTR) continue;
+        if (written <= 0) {
+            ok = false;
+            break;
+        }
+        offset += static_cast<std::size_t>(written);
+    }
+    if (ok && ::fsync(fd) != 0) ok = false;
+    if (::close(fd) != 0) ok = false;
+    return ok;
+}
+
+bool wait_for_pipewire(const std::atomic<bool> &running,
+                       std::chrono::milliseconds timeout) {
+    const Clock::time_point deadline = Clock::now() + timeout;
+    while (running.load(std::memory_order_acquire) && Clock::now() < deadline) {
+        if (pipewire_socket_state() == PipewireSocketState::ready) return true;
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+    return false;
+}
+
+bool set_normalization_preference(const std::string &path) {
+    std::string content;
+    struct stat info{};
+    if (::lstat(path.c_str(), &info) == 0) {
+        if (!S_ISREG(info.st_mode) || info.st_size < 0 || info.st_size > 256 * 1024)
+            return false;
+        FILE *file = std::fopen(path.c_str(), "rb");
+        if (!file) return false;
+        content.resize(static_cast<std::size_t>(info.st_size));
+        std::size_t offset = 0;
+        while (offset < content.size()) {
+            const std::size_t count = std::fread(&content[offset], 1,
+                                                  content.size() - offset, file);
+            if (!count) {
+                const bool ok = std::feof(file) != 0;
+                std::fclose(file);
+                if (!ok) return false;
+                content.resize(offset);
+                break;
+            }
+            offset += count;
+        }
+        std::fclose(file);
+    } else if (errno != ENOENT) {
+        return false;
+    }
+
+    std::string updated;
+    updated.reserve(content.size() + 32);
+    std::size_t begin = 0;
+    while (begin < content.size()) {
+        std::size_t end = content.find('\n', begin);
+        const bool has_newline = end != std::string::npos;
+        if (!has_newline) end = content.size();
+        std::size_t line_end = end;
+        if (line_end > begin && content[line_end - 1] == '\r') --line_end;
+        const std::string line = content.substr(begin, line_end - begin);
+        if (line.rfind("audio.normalize_v2=", 0) != 0) {
+            updated.append(content, begin, end - begin);
+            if (has_newline) updated.push_back('\n');
+            else if (!updated.empty() && updated.back() != '\n') updated.push_back('\n');
+        }
+        begin = has_newline ? end + 1 : content.size();
+    }
+    updated += "audio.normalize_v2=false\n";
+
+    const std::string temporary = path + ".gta6fm-tmp";
+    int fd = ::open(temporary.c_str(),
+        O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (fd < 0) return false;
+    struct stat temporary_info{};
+    bool ok = ::fstat(fd, &temporary_info) == 0 && S_ISREG(temporary_info.st_mode) &&
+              ::fchmod(fd, 0600) == 0;
+    std::size_t offset = 0;
+    while (ok && offset < updated.size()) {
+        const ssize_t written = ::write(fd, updated.data() + offset, updated.size() - offset);
+        if (written < 0 && errno == EINTR) continue;
+        if (written <= 0) {
+            ok = false;
+            break;
+        }
+        offset += static_cast<std::size_t>(written);
+    }
+    if (ok && ::fsync(fd) != 0) ok = false;
+    if (::close(fd) != 0) ok = false;
+    if (ok && ::rename(temporary.c_str(), path.c_str()) != 0) ok = false;
+    if (ok && ::chmod(path.c_str(), 0600) != 0) ok = false;
+    if (!ok) (void)::unlink(temporary.c_str());
+    return ok;
+}
+
+bool ensure_soloist_preferences() {
+    const std::string settings = std::string(kSoloistDataPath) + "/settings";
+    if (!ensure_private_directory(settings) ||
+        !set_normalization_preference(settings + "/prefs"))
+        return false;
+
+    const std::string users_path = settings + "/Users";
+    DIR *users = ::opendir(users_path.c_str());
+    if (!users) return errno == ENOENT;
+    bool ok = true;
+    for (dirent *entry = ::readdir(users); entry && ok; entry = ::readdir(users)) {
+        if (entry->d_name[0] == '.' &&
+            (entry->d_name[1] == '\0' ||
+             (entry->d_name[1] == '.' && entry->d_name[2] == '\0')))
+            continue;
+        const std::string user_path = users_path + "/" + entry->d_name;
+        struct stat user_info{};
+        if (::lstat(user_path.c_str(), &user_info) != 0 || !S_ISDIR(user_info.st_mode)) {
+            ok = false;
+            break;
+        }
+        ok = set_normalization_preference(user_path + "/prefs");
+    }
+    ::closedir(users);
+    return ok;
+}
+
+bool soloist_control_port_open() noexcept {
+    int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return false;
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    address.sin_port = htons(kSoloistWsPort);
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    const bool open = ::connect(fd, reinterpret_cast<sockaddr *>(&address),
+                                sizeof(address)) == 0;
+    ::close(fd);
+    return open;
+}
+
+enum class DaemonLaunchResult {
+    started,
+    configuration_failed,
+    missing_runtime,
+    invalid_runtime,
+    loader_unavailable,
+    transfer_failed,
+    pipewire_start_failed,
+};
+
+bool wait_for_loader_writable(int fd, const std::atomic<bool> &running,
+                              Clock::time_point deadline) noexcept {
+    while (running.load(std::memory_order_acquire)) {
+        const auto now = Clock::now();
+        if (now >= deadline) return false;
+        const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+            deadline - now).count();
+        const int timeout = static_cast<int>(std::min<std::int64_t>(
+            kSocketPollMs, std::max<std::int64_t>(1, remaining)));
+        pollfd writable{};
+        writable.fd = fd;
+        writable.events = POLLOUT;
+        const int ready = ::poll(&writable, 1, timeout);
+        if (ready > 0)
+            return (writable.revents & POLLOUT) != 0 &&
+                   (writable.revents & (POLLERR | POLLHUP | POLLNVAL)) == 0;
+        if (ready < 0 && errno != EINTR) return false;
+    }
+    return false;
+}
+
+DaemonLaunchResult send_qemu_elf_to_loader(
+    const std::atomic<bool> &running) noexcept {
+    int input = ::open(kQemuElfPath, O_RDONLY | O_CLOEXEC);
+    if (input < 0) return DaemonLaunchResult::missing_runtime;
+
+    struct stat info{};
+    if (::fstat(input, &info) != 0 || !S_ISREG(info.st_mode) ||
+        info.st_size < 64 || static_cast<std::uint64_t>(info.st_size) > kQemuElfMaxBytes) {
+        ::close(input);
+        return DaemonLaunchResult::invalid_runtime;
+    }
+
+    std::array<std::uint8_t, 20> elf_header{};
+    const ssize_t header_size = ::read(input, elf_header.data(), elf_header.size());
+    const bool valid_elf = header_size == static_cast<ssize_t>(elf_header.size()) &&
+        elf_header[0] == 0x7f && elf_header[1] == 'E' &&
+        elf_header[2] == 'L' && elf_header[3] == 'F' &&
+        elf_header[4] == 2 && elf_header[5] == 1 &&
+        elf_header[18] == 62 && elf_header[19] == 0;
+    if (!valid_elf || ::lseek(input, 0, SEEK_SET) != 0) {
+        ::close(input);
+        return DaemonLaunchResult::invalid_runtime;
+    }
+
+    int output = ::socket(AF_INET, SOCK_STREAM, 0);
+    if (output < 0) {
+        ::close(input);
+        return DaemonLaunchResult::loader_unavailable;
+    }
+    const int old_flags = ::fcntl(output, F_GETFL, 0);
+    if (old_flags < 0 || ::fcntl(output, F_SETFL, old_flags | O_NONBLOCK) != 0) {
+        ::close(output);
+        ::close(input);
+        return DaemonLaunchResult::loader_unavailable;
+    }
+
+    sockaddr_in loader{};
+    loader.sin_family = AF_INET;
+    loader.sin_port = htons(9021);
+    loader.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    const Clock::time_point deadline = Clock::now() + kLoaderTransferTimeout;
+    int connected = ::connect(output, reinterpret_cast<sockaddr *>(&loader), sizeof(loader));
+    if (connected != 0 && errno == EINPROGRESS &&
+        wait_for_loader_writable(output, running, deadline)) {
+        int socket_error = 0;
+        socklen_t error_size = sizeof(socket_error);
+        connected = (::getsockopt(output, SOL_SOCKET, SO_ERROR,
+                                  &socket_error, &error_size) == 0 && socket_error == 0)
+            ? 0 : -1;
+    }
+    if (connected != 0) {
+        ::close(output);
+        ::close(input);
+        return DaemonLaunchResult::loader_unavailable;
+    }
+
+    std::array<std::uint8_t, 64 * 1024> buffer{};
+    std::uint64_t sent = 0;
+    const std::uint64_t expected = static_cast<std::uint64_t>(info.st_size);
+    bool complete = true;
+    while (sent < expected && running.load(std::memory_order_acquire) &&
+           Clock::now() < deadline) {
+        const std::size_t wanted = static_cast<std::size_t>(
+            std::min<std::uint64_t>(buffer.size(), expected - sent));
+        const ssize_t count = ::read(input, buffer.data(), wanted);
+        if (count < 0 && errno == EINTR) continue;
+        if (count <= 0) {
+            complete = false;
+            break;
+        }
+
+        std::size_t offset = 0;
+        const std::size_t chunk_size = static_cast<std::size_t>(count);
+        while (offset < chunk_size) {
+            const ssize_t written = ::send(output, buffer.data() + offset,
+                chunk_size - offset, MSG_NOSIGNAL);
+            if (written < 0 && errno == EINTR) continue;
+            if (written < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) &&
+                wait_for_loader_writable(output, running, deadline))
+                continue;
+            if (written <= 0) {
+                complete = false;
+                break;
+            }
+            offset += static_cast<std::size_t>(written);
+            sent += static_cast<std::size_t>(written);
+        }
+        if (!complete) break;
+    }
+
+    (void)::shutdown(output, SHUT_WR);
+    ::close(output);
+    ::close(input);
+    return complete && sent == expected
+        ? DaemonLaunchResult::started : DaemonLaunchResult::transfer_failed;
+}
+
+DaemonLaunchResult launch_soloist_daemon(const std::atomic<bool> &running) {
+    if (!ensure_soloist_preferences()) return DaemonLaunchResult::configuration_failed;
+
+    PipewireSocketState pipewire = pipewire_socket_state();
+    if (pipewire == PipewireSocketState::error)
+        return DaemonLaunchResult::pipewire_start_failed;
+    if (pipewire == PipewireSocketState::stale) {
+        if (::unlink(kPipewireSocketPath) != 0 && errno != ENOENT)
+            return DaemonLaunchResult::pipewire_start_failed;
+        pipewire = PipewireSocketState::absent;
+    }
+    if (pipewire == PipewireSocketState::absent) {
+        if (!write_runtime_mode("pipewire"))
+            return DaemonLaunchResult::configuration_failed;
+        const DaemonLaunchResult start_pipewire = send_qemu_elf_to_loader(running);
+        if (start_pipewire != DaemonLaunchResult::started) return start_pipewire;
+        if (!wait_for_pipewire(running, std::chrono::seconds(15)))
+            return DaemonLaunchResult::pipewire_start_failed;
+    }
+
+    if (!write_runtime_mode("soloist"))
+        return DaemonLaunchResult::configuration_failed;
+    return send_qemu_elf_to_loader(running);
+}
+
 class Provider {
 public:
     Provider() { state_.remote_context = 1; }
@@ -210,6 +553,7 @@ public:
             logger_.store(logger, std::memory_order_release);
             desired_active_.store(false, std::memory_order_release);
             desired_paused_.store(true, std::memory_order_release);
+            daemon_launch_requested_.store(false, std::memory_order_release);
             pause_state_.reset();
             awaiting_track_change_.store(false, std::memory_order_release);
             generation_.fetch_add(1u, std::memory_order_acq_rel);
@@ -243,6 +587,12 @@ public:
             std::memcpy(command.uri, uri, n);
         }
         return commands_.push(command);
+    }
+
+    void retry_pairing() noexcept {
+        if (!running_.load(std::memory_order_acquire)) return;
+        daemon_launch_requested_.store(true, std::memory_order_release);
+        (void)enqueue(CommandType::retry_pairing);
     }
 
     void set_active(bool active) noexcept {
@@ -329,8 +679,27 @@ private:
 
     bool ensure_storage() {
         const std::string dir = data_dir_ + "/spotify";
-        if (mkdir(dir.c_str(), 0700) != 0 && errno != EEXIST) return false;
-        if (chmod(dir.c_str(), 0700) != 0) return false;
+        if (!ensure_private_directory(dir)) return false;
+        const std::string auth_dir = dir + "/auth";
+        if (!ensure_private_directory(auth_dir) ||
+            !ensure_private_directory(auth_dir + "/run") ||
+            !ensure_private_directory(auth_dir + "/config") ||
+            !ensure_private_directory(auth_dir + "/data") ||
+            !ensure_private_directory(auth_dir + "/cache") ||
+            !ensure_private_directory(auth_dir + "/session"))
+            return false;
+        const std::string key_path = auth_dir + "/soloist-api-key";
+        const int key_fd = ::open(key_path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+        if (key_fd >= 0) {
+            struct stat key_info{};
+            const bool key_ok = ::fstat(key_fd, &key_info) == 0 &&
+                S_ISREG(key_info.st_mode) && ::fchmod(key_fd, 0600) == 0;
+            ::close(key_fd);
+            if (!key_ok)
+                return false;
+        } else if (errno != ENOENT) {
+            return false;
+        }
         favorites_path_ = dir + "/favorites.txt";
         recent_path_ = dir + "/recent-contexts.txt";
         return true;
@@ -803,13 +1172,17 @@ private:
     void worker_loop() {
         (void)mg_init_library(0);
         load_lists();
-        if (!ensure_storage())
+        const bool storage_ready = ensure_storage();
+        if (!storage_ready)
             set_status(SPOTIFY_STATUS_ERROR, "Spotify context storage could not be opened");
         else
             set_status(SPOTIFY_STATUS_DISCONNECTED,
-                       "Start the Spotify Soloist PS5 daemon to connect");
+                       "Starting the PS5 Spotify receiver when its runtime is installed");
         pcm_worker_ = std::thread(&Provider::pcm_loop, this);
 
+        bool daemon_launch_attempted = false;
+        bool awaiting_daemon = false;
+        Clock::time_point daemon_start_deadline{};
         while (running_.load(std::memory_order_acquire)) {
             char error[256]{};
             ws_alive_.store(true, std::memory_order_release);
@@ -820,13 +1193,65 @@ private:
                 ws_alive_.store(false, std::memory_order_release);
                 transport_was_allowed_.store(false, std::memory_order_release);
                 logged_in_.store(false, std::memory_order_release);
-                if (running_.load(std::memory_order_acquire))
-                    set_status(SPOTIFY_STATUS_DISCONNECTED,
-                               "Soloist PS5 daemon unavailable · retrying");
+                const bool retry_launch = daemon_launch_requested_.exchange(
+                    false, std::memory_order_acq_rel);
+                if (running_.load(std::memory_order_acquire) &&
+                    (!daemon_launch_attempted || retry_launch)) {
+                    daemon_launch_attempted = true;
+                    if (soloist_control_port_open()) {
+                        set_status(SPOTIFY_STATUS_CONNECTING,
+                            "Spotify receiver is running · reconnecting its local control link");
+                    } else if (!storage_ready) {
+                        set_status(SPOTIFY_STATUS_ERROR,
+                            "Spotify private storage is unavailable · check its PS5 permissions");
+                    } else {
+                        set_status(SPOTIFY_STATUS_CONNECTING,
+                            "Starting PipeWire and Spotify Soloist on PS5");
+                        switch (launch_soloist_daemon(running_)) {
+                        case DaemonLaunchResult::started:
+                            awaiting_daemon = true;
+                            daemon_start_deadline = Clock::now() + std::chrono::seconds(20);
+                            set_status(SPOTIFY_STATUS_CONNECTING,
+                                "Starting Spotify receiver on PS5 · waiting for local connection");
+                            log("PipeWire and Spotify Soloist PS5 ELFs sent to local elfldr");
+                            break;
+                        case DaemonLaunchResult::configuration_failed:
+                            set_status(SPOTIFY_STATUS_ERROR,
+                                "Could not prepare private Spotify settings on PS5");
+                            break;
+                        case DaemonLaunchResult::missing_runtime:
+                            set_status(SPOTIFY_STATUS_ERROR,
+                                "Install qemu-x86_64-ps5.elf under /data/gta6-fm/spotify");
+                            break;
+                        case DaemonLaunchResult::invalid_runtime:
+                            set_status(SPOTIFY_STATUS_ERROR,
+                                "Spotify PS5 runtime ELF is invalid or exceeds 96 MiB");
+                            break;
+                        case DaemonLaunchResult::loader_unavailable:
+                            set_status(SPOTIFY_STATUS_ERROR,
+                                "PS5 elfldr is unavailable on localhost:9021");
+                            break;
+                        case DaemonLaunchResult::transfer_failed:
+                            set_status(SPOTIFY_STATUS_ERROR,
+                                "Could not send Spotify PS5 runtime to elfldr");
+                            break;
+                        case DaemonLaunchResult::pipewire_start_failed:
+                            set_status(SPOTIFY_STATUS_ERROR,
+                                "PipeWire did not start · check the PipeWire binary and GTA6-FM sink config");
+                            break;
+                        }
+                    }
+                } else if (awaiting_daemon && Clock::now() >= daemon_start_deadline) {
+                    awaiting_daemon = false;
+                    set_status(SPOTIFY_STATUS_ERROR,
+                        "Spotify receiver did not start · check rootfs, API key, and PipeWire setup");
+                }
                 sleep_briefly(running_, 1500);
                 continue;
             }
 
+            daemon_launch_requested_.store(false, std::memory_order_release);
+            awaiting_daemon = false;
             transport_was_allowed_.store(false, std::memory_order_release);
             ws_connection_.store(connection, std::memory_order_release);
             set_status(SPOTIFY_STATUS_CONNECTING,
@@ -1037,6 +1462,7 @@ private:
     std::atomic<bool> pcm_paused_{true};
     std::atomic<bool> overrun_reported_{false};
     std::atomic<bool> transport_was_allowed_{false};
+    std::atomic<bool> daemon_launch_requested_{false};
     std::atomic<struct mg_connection *> ws_connection_{nullptr};
     CommandRing commands_;
     PcmBlockRing ring_;
@@ -1080,7 +1506,7 @@ void spotify_provider_refresh(void) {
 }
 
 void spotify_provider_retry_pairing(void) {
-    (void)gta6fm::spotify::g_provider.enqueue(gta6fm::spotify::CommandType::retry_pairing);
+    gta6fm::spotify::g_provider.retry_pairing();
 }
 
 int spotify_provider_select_context(const char *uri, int shuffle) {

@@ -1,0 +1,83 @@
+# Spotify Soloist runtime on PS5
+
+## Runtime flow
+
+GTA6-FM starts the PS5 QEMU Linux-user payload from its background worker by
+streaming the ELF to the local elfldr on port `9021`. It launches two QEMU
+instances in sequence:
+
+1. PipeWire starts with one fixed ALSA sink named `GTA6-FM`. GTA6-FM waits for
+   PipeWire's private Unix socket before continuing.
+2. Spotify Soloist starts as a Spotify Connect receiver and routes output to
+   that PipeWire sink. The phone selects `GTA6-FM` from Spotify's device list
+   and controls playback.
+
+The controller hook and MVFG render thread never perform file, OAuth, REST, or
+socket work. Provider audio and control workers use bounded buffers and
+localhost sockets. The PCM route is PipeWire to the GTA6-FM ALSA plugin to the
+provider's bounded handoff ring and the existing game audio sink.
+
+This Connect setup uses phone pairing and a Spotify developer device API key;
+it is not the earlier browser OAuth/PKCE design. Spotify Premium and a
+Spotify for Developers account are required by the Soloist setup. GTA6-FM
+does not include the Soloist binary or the user-specific key.
+
+## Files on the console
+
+Install the QEMU ELF from the `Build PS5 QEMU Linux-user` artifact and the
+bridge plugin from the integrated build artifact. Prepare this layout:
+
+```text
+/data/gta6-fm/spotify/
+  qemu-x86_64-ps5.elf
+  rootfs/
+    usr/bin/pipewire
+    opt/spotify/soloist
+    opt/gta6fm/pipewire/pipewire.conf
+    opt/gta6fm/asound.conf
+    opt/gta6fm/alsa-lib/libasound_module_pcm_gta6fm.so
+    ...PipeWire, SPA ALSA, ALSA, libc, and Soloist runtime libraries...
+    etc/ssl/certs/...
+  auth/
+    soloist-api-key       # mode 0600, one line
+    runtime-mode          # managed by GTA6-FM, mode 0600
+    run/                  # PipeWire socket and runtime files
+    config/
+    data/
+    cache/
+    session/              # Soloist's pairing/session state
+```
+
+Copy `ps5/pipewire.conf` and `alsa/asound.conf` from the artifact to their
+paths above. The Linux x86-64 rootfs must include the dynamic loader and every
+shared library and PipeWire SPA module required by the chosen Soloist and
+PipeWire builds. Keep it on console storage under the GTA6-FM data directory.
+
+Create `auth/soloist-api-key` with the Spotify developer device API key and
+restrict it to the console owner (`0600`). The provider rejects a symlink,
+non-regular file, or a file with group/world permissions. The key is read only
+when Soloist starts and is not compiled into the PS5 ELF or written to logs.
+Keep the `auth` directory private (`0700`); Soloist session and pairing state
+are stored separately under `auth/session`.
+
+## Provider behavior and limits
+
+Soloist's WebSocket control API is bound to `127.0.0.1:49327`; PCM arrives on
+`127.0.0.1:49328`. The provider pauses the Connect receiver when GTA6-FM's
+existing game-state gate disallows playback, flushes queued PCM on source or
+pause transitions, and sends track and artist metadata to the radio title
+card. Previous and Next are sent through Soloist's local API. Playlist
+selection and account-library browsing remain phone-side; Soloist's local API
+does not provide GTA6-FM with a Spotify recent-playlists catalogue.
+
+PipeWire is configured for one 44.1 kHz stereo S16 ALSA sink with channel
+mixing and node resampling disabled. GTA6-FM performs its existing conversion
+to the 48 kHz game sink. No equalizer, crossfade, loudness normalization, or
+additional game-side audio mix is added by this route.
+
+QEMU Linux-user uses software TCG translation for guest instructions. The
+cross-build does not establish hardware-accelerated guest execution or
+on-console performance. The workflow artifact also does not verify the
+console's elfldr behavior, Linux rootfs compatibility, Spotify pairing, or
+audible PCM; those require testing on the target PS5. Do not treat a successful
+CI build as proof of console playback.

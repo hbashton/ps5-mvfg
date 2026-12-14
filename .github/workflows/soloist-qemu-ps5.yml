@@ -53,6 +53,12 @@ jobs:
           git -C "$RUNNER_TEMP/xpsemu-reference" checkout eb2704be22792747adee08779bb6fb3a65f69a0c
           python3 toolchain/qemu/patch-xpsemu-libc-stubs.py \
             "$RUNNER_TEMP/xpsemu-reference/ps5/compat/libc_stubs.c"
+          python3 toolchain/qemu/patch-xpsemu-libc-stubs.py \
+            "$RUNNER_TEMP/xpsemu-reference/ps5/compat/libc_stubs.c"
+          for symbol in pipe2 strsignal posix_madvise nftw; do
+            grep -F "#pragma weak $symbol" \
+              "$RUNNER_TEMP/xpsemu-reference/ps5/compat/libc_stubs.c"
+          done
 
       - name: Build PS5 GLib compatibility dependencies
         env:
@@ -99,6 +105,10 @@ jobs:
           git -C "$qemu_src" checkout 20c0565dea3cafee2ac9f1e9e28b4ee2b1df7746
           python3 toolchain/qemu/patch-linux-user-freebsd.py "$qemu_src"
           python3 toolchain/qemu/patch-linux-user-freebsd-signals.py "$qemu_src"
+          python3 toolchain/qemu/patch-ps5-soloist-defaults.py "$qemu_src/linux-user/main.c"
+          python3 toolchain/qemu/patch-ps5-soloist-defaults.py "$qemu_src/linux-user/main.c"
+          grep -Fq 'O_RDONLY | O_CLOEXEC | O_NOFOLLOW' "$qemu_src/linux-user/main.c"
+          test "$(grep -Fc 'GTA6-FM: run the console-local PipeWire and Soloist modes.' "$qemu_src/linux-user/main.c")" -eq 1
           mkdir "$qemu_src/build"
           cd "$qemu_src/build"
           compat_flags='-Wl,--wrap=mmap -Wl,--wrap=munmap -Wl,--wrap=getcontext -Wl,--wrap=makecontext -Wl,--wrap=swapcontext'
@@ -133,6 +143,7 @@ jobs:
           {
             echo "QEMU https://github.com/qemu/qemu.git $(git -C "$qemu_src" rev-parse HEAD)"
             echo 'PS5 compatibility reference https://github.com/ZiZc3/XPSemu.git eb2704be22792747adee08779bb6fb3a65f69a0c'
+            echo "GTA6-FM QEMU defaults and PS5 libc weak-symbol patches from revision $(git rev-parse HEAD)"
             echo 'Meson https://github.com/mesonbuild/meson.git 187ef425f96b9ba091edce56e9491373c51b2a34 (1.5.2)'
             echo 'GLib https://github.com/GNOME/glib.git 41eca60845d3fc309af361f5e7f801ba339099aa'
             echo 'gvdb https://github.com/GNOME/gvdb.git 2b42fc75f09dbe1cd1057580b5782b08f2dcb400'
@@ -154,3 +165,6 @@ jobs:
             ${{ runner.temp }}/qemu-ps5-source-manifest.txt
             ${{ runner.temp }}/qemu-ps5-sha256.txt
             ${{ runner.temp }}/qemu-ps5-build.log
+            native/gta6-fm/spotify-daemon/PS5-RUNTIME.md
+            native/gta6-fm/spotify-daemon/ps5/pipewire.conf
+            native/gta6-fm/spotify-daemon/alsa/asound.conf

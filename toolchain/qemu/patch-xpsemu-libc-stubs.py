@@ -25,6 +25,10 @@ SYMBOLS = (
     "procctl",
     "thr_kill2",
     "getprotobyname",
+    "pipe2",
+    "strsignal",
+    "posix_madvise",
+    "nftw",
 )
 
 
