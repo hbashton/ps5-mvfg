@@ -199,25 +199,38 @@ int main(void)
 	pthread_mutex_unlock(&server.lock);
 	snd_pcm_hw_params_t *hardware = NULL;
 	snd_pcm_sw_params_t *software = NULL;
+	const char *stage = "allocate hardware parameters";
 	result = snd_pcm_hw_params_malloc(&hardware);
-	if (result >= 0)
+	if (result >= 0) {
+		stage = "initialize hardware parameters";
 		result = snd_pcm_hw_params_any(pcm, hardware);
-	if (result >= 0)
+	}
+	if (result >= 0) {
+		stage = "set interleaved access";
 		result = snd_pcm_hw_params_set_access(pcm, hardware,
 						      SND_PCM_ACCESS_RW_INTERLEAVED);
-	if (result >= 0)
+	}
+	if (result >= 0) {
+		stage = "set FLOAT_LE format";
 		result = snd_pcm_hw_params_set_format(pcm, hardware,
 						      SND_PCM_FORMAT_FLOAT_LE);
-	if (result >= 0)
+	}
+	if (result >= 0) {
+		stage = "set stereo channels";
 		result = snd_pcm_hw_params_set_channels(pcm, hardware, 2);
-	if (result >= 0)
+	}
+	if (result >= 0) {
+		stage = "set 44100 Hz rate";
 		result = snd_pcm_hw_params_set_rate(pcm, hardware, 44100, 0);
-	if (result >= 0)
+	}
+	if (result >= 0) {
+		stage = "commit hardware parameters";
 		result = snd_pcm_hw_params(pcm, hardware);
+	}
 	if (hardware)
 		snd_pcm_hw_params_free(hardware);
 	if (result < 0) {
-		fprintf(stderr, "hardware negotiation: %s\n", snd_strerror(result));
+		fprintf(stderr, "%s: %s\n", stage, snd_strerror(result));
 		snd_pcm_close(pcm);
 		close(server.listener);
 		(void)pthread_join(thread, NULL);
