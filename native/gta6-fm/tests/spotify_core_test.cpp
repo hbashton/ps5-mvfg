@@ -195,6 +195,13 @@ static void stale_playback_snapshot_does_not_acknowledge_track_request() {
     assert(track_change_request_complete(false, true));
 }
 
+static void retry_does_not_duplicate_a_pending_soloist_launch() {
+    assert(should_launch_soloist(false, false, false));
+    assert(!should_launch_soloist(true, false, false));
+    assert(!should_launch_soloist(true, true, true));
+    assert(should_launch_soloist(true, true, false));
+}
+
 static void premium_policy_never_selects_free_fallbacks() {
     constexpr std::uint32_t kOgg96 = 0;
     constexpr std::uint32_t kOgg320 = 2;
@@ -300,6 +307,7 @@ int main() {
     expiry_and_disconnect_states_are_explicit();
     pcm_readiness_requires_format_samples_and_open_game_gate();
     stale_playback_snapshot_does_not_acknowledge_track_request();
+    retry_does_not_duplicate_a_pending_soloist_launch();
     premium_policy_never_selects_free_fallbacks();
     soloist_wire_handles_fragmented_format_and_pcm();
     soloist_wire_rejects_oversized_or_unframed_audio();

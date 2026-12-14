@@ -1258,8 +1258,11 @@ private:
                 logged_in_.store(false, std::memory_order_release);
                 const bool retry_launch = daemon_launch_requested_.exchange(
                     false, std::memory_order_acq_rel);
+                const bool startup_pending = awaiting_daemon &&
+                    Clock::now() < daemon_start_deadline;
                 if (running_.load(std::memory_order_acquire) &&
-                    (!daemon_launch_attempted || retry_launch)) {
+                    should_launch_soloist(daemon_launch_attempted, retry_launch,
+                                          startup_pending)) {
                     daemon_launch_attempted = true;
                     if (soloist_control_port_open()) {
                         set_status(SPOTIFY_STATUS_CONNECTING,

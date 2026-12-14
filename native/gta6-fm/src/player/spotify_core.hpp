@@ -195,6 +195,12 @@ inline constexpr bool track_change_request_complete(bool item_changed,
     return item_changed || explicit_track_event;
 }
 
+inline constexpr bool should_launch_soloist(bool attempt_made,
+                                            bool retry_requested,
+                                            bool startup_pending) noexcept {
+    return !attempt_made || (retry_requested && !startup_pending);
+}
+
 /* Tracks phone pause separately from game policy. Soloist reports state, but
    does not correlate an event to the command that caused it. Keep system
    pause/resume requests in flight until a matching playback state arrives so
