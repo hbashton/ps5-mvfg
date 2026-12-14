@@ -129,6 +129,9 @@ sigill_handler:
     lea success(%rip), %rsi
     mov $success_len, %edx
     syscall
+    mov $60, %eax
+    xor %edi, %edi
+    syscall
 
 bad_signal:
     mov $60, %eax
