@@ -143,11 +143,18 @@ jobs:
           cp "$inotify_src/LICENSE" "$RUNNER_TEMP/libinotify-kqueue-LICENSE.txt"
           cd "$inotify_src"
           ./autogen.sh
+          # These probes execute target code; keep optional kernel-specific
+          # behavior disabled until it can be measured on the PS5 itself.
           CC="$sdk/bin/prospero-clang" \
           AR=ar \
           RANLIB=ranlib \
           CFLAGS="-O2 -I$prefix/include" \
           LDFLAGS="-L$prefix/lib" \
+          ik_cv_have_note_extend_in=no \
+          ik_cv_have_note_extend_out=no \
+          ik_cv_have_o_path=no \
+          ik_cv_have_o_empty_path=no \
+          ik_cv_have_at_empty_path=no \
             ./configure \
               --host=x86_64-unknown-freebsd \
               --prefix="$prefix" \
