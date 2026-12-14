@@ -789,6 +789,13 @@ stub_freebsd_sysv_dispatch(source_dir)
 replace_once(
     source_dir,
     "linux-user/syscall.c",
+    "{ TARGET_O_SYNC,      TARGET_O_DSYNC,     O_SYNC,      O_DSYNC,     },",
+    "/* PS5 has no O_DSYNC; its O_SYNC is the safe stronger equivalent. */\n"
+    "  { TARGET_O_SYNC,      TARGET_O_DSYNC,     O_SYNC,      O_SYNC,      },",
+)
+replace_once(
+    source_dir,
+    "linux-user/syscall.c",
     "#define winsize host_winsize",
     """#ifdef CONFIG_FREEBSD
 /* Use FreeBSD's public tty header before Linux UAPI renames winsize. */

@@ -129,6 +129,36 @@ jobs:
           PKG_CONFIG_PATH= \
             "$RUNNER_TEMP/xpsemu-reference/ps5/pkg-config" --libs epoll-shim
 
+      - name: Cross-build pinned FreeBSD libinotify-kqueue
+        env:
+          PS5_PAYLOAD_SDK: ${{ runner.temp }}/ps5-sdk/ps5-payload-sdk
+        run: |
+          set -euo pipefail
+          inotify_src="$RUNNER_TEMP/libinotify-kqueue"
+          sdk="$PS5_PAYLOAD_SDK"
+          prefix="$RUNNER_TEMP/xpsemu-reference/ps5/deps/prefix"
+          git clone --filter=blob:none https://github.com/libinotify-kqueue/libinotify-kqueue.git "$inotify_src"
+          git -C "$inotify_src" checkout cc614f659a6a8ca3529328fe278bfc303c35cd5c
+          test "$(git -C "$inotify_src" rev-parse HEAD)" = cc614f659a6a8ca3529328fe278bfc303c35cd5c
+          cp "$inotify_src/LICENSE" "$RUNNER_TEMP/libinotify-kqueue-LICENSE.txt"
+          cd "$inotify_src"
+          ./autogen.sh
+          CC="$sdk/bin/prospero-clang" \
+          AR=ar \
+          RANLIB=ranlib \
+          CFLAGS="-O2 -I$prefix/include" \
+          LDFLAGS="-L$prefix/lib" \
+            ./configure \
+              --host=x86_64-unknown-freebsd \
+              --prefix="$prefix" \
+              --libdir="$prefix/lib" \
+              --disable-shared \
+              --enable-static
+          make -j2 libinotify.la
+          make install
+          test -f "$prefix/include/sys/inotify.h"
+          test -f "$prefix/lib/libinotify.a"
+
       - name: Cross-build QEMU x86_64 Linux-user for PS5
         env:
           PS5_PAYLOAD_SDK: ${{ runner.temp }}/ps5-sdk/ps5-payload-sdk
@@ -144,8 +174,6 @@ jobs:
           git clone --filter=blob:none https://github.com/qemu/qemu.git "$qemu_src"
           git -C "$qemu_src" checkout 20c0565dea3cafee2ac9f1e9e28b4ee2b1df7746
           python3 toolchain/qemu/patch-linux-user-freebsd.py "$qemu_src"
-          python3 toolchain/qemu/patch-qemu-inotify-uapi.py "$qemu_src/linux-user/fd-trans.c"
-          python3 toolchain/qemu/patch-qemu-inotify-uapi.py "$qemu_src/linux-user/fd-trans.c"
           python3 toolchain/qemu/patch-qemu-mmap-min-addr-ps5.py "$qemu_src/common-user/mmap-min-addr.c"
           python3 toolchain/qemu/patch-qemu-mmap-min-addr-ps5.py "$qemu_src/common-user/mmap-min-addr.c"
           python3 toolchain/qemu/patch-linux-user-freebsd-signals.py "$qemu_src"
@@ -157,6 +185,8 @@ jobs:
           grep -Fq 'O_RDONLY | O_CLOEXEC | O_NOFOLLOW' "$qemu_src/linux-user/main.c"
           test "$(grep -Fc 'GTA6-FM: run the console-local PipeWire and Soloist modes.' "$qemu_src/linux-user/main.c")" -eq 1
           test -f "$GITHUB_WORKSPACE/toolchain/qemu/ps5-compat/endian.h"
+          test -f "$prefix/include/sys/inotify.h"
+          test -f "$prefix/lib/libinotify.a"
           mkdir "$qemu_src/build"
           cd "$qemu_src/build"
           compat_flags='-Wl,--wrap=mmap -Wl,--wrap=munmap -Wl,--wrap=getcontext -Wl,--wrap=makecontext -Wl,--wrap=swapcontext'
@@ -166,6 +196,8 @@ jobs:
           PKG_CONFIG="$RUNNER_TEMP/xpsemu-reference/ps5/pkg-config" \
           PKG_CONFIG_LIBDIR="$prefix/lib/pkgconfig:$prefix/libdata/pkgconfig" \
           PKG_CONFIG_PATH= \
+          CFLAGS="-I$prefix/include" \
+          LDFLAGS="-L$prefix/lib" \
           ../configure \
             --cross-prefix="$sdk/bin/prospero-" \
             --cc="$sdk/bin/prospero-clang" \
@@ -201,7 +233,8 @@ jobs:
             echo 'epoll-shim https://github.com/jiixyj/epoll-shim.git 18159584bb3d17e601b9315a7398ace018251bdc'
             echo 'epoll-shim PS5 Capsicum feature-probe patch from GTA6-FM revision '"$(git rev-parse HEAD)"
             echo 'QEMU PS5 mmap-min-addr fallback from GTA6-FM revision '"$(git rev-parse HEAD)"
-            echo 'QEMU PS5 inotify UAPI types patch from GTA6-FM revision '"$(git rev-parse HEAD)"
+            echo 'libinotify-kqueue https://github.com/libinotify-kqueue/libinotify-kqueue.git cc614f659a6a8ca3529328fe278bfc303c35cd5c (MIT)'
+            echo 'QEMU PS5 O_DSYNC to O_SYNC compatibility patch from GTA6-FM revision '"$(git rev-parse HEAD)"
             echo 'QEMU PS5 CLOCK_BOOTTIME compatibility patch from GTA6-FM revision '"$(git rev-parse HEAD)"
             echo 'QEMU PS5 endian.h to sys/endian.h compatibility shim from GTA6-FM revision '"$(git rev-parse HEAD)"
             echo 'PS5 SDK https://github.com/ps5-payload-dev/sdk/releases/tag/v0.50 sha256=2993a69e52fea04a32bf1753318fc60b3f918ab635bdf946870e7d1849557bb2'
@@ -220,6 +253,7 @@ jobs:
             ${{ runner.temp }}/qemu-ps5-source-manifest.txt
             ${{ runner.temp }}/qemu-ps5-sha256.txt
             ${{ runner.temp }}/qemu-ps5-build.log
+            ${{ runner.temp }}/libinotify-kqueue-LICENSE.txt
             native/gta6-fm/spotify-daemon/PS5-RUNTIME.md
             native/gta6-fm/spotify-daemon/ps5/pipewire.conf
             native/gta6-fm/spotify-daemon/alsa/asound.conf
