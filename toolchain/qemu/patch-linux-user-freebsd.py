@@ -417,10 +417,11 @@ static int safe_epoll_pwait(int epfd, struct epoll_event *events, int maxevents,
                             int timeout, const sigset_t *sigmask,
                             size_t sigsetsize)
 {
-    if (sigmask || sigsetsize) {
+    if (sigmask) {
         errno = ENOSYS;
         return -1;
     }
+    (void)sigsetsize;
     return epoll_wait(epfd, events, maxevents, timeout);
 }
 
@@ -430,10 +431,11 @@ static int safe_epoll_pwait2(int epfd, struct epoll_event *events,
 {
     int timeout_ms = -1;
     uint64_t timeout_ns;
-    if (sigmask || sigsetsize) {
+    if (sigmask) {
         errno = ENOSYS;
         return -1;
     }
+    (void)sigsetsize;
     if (timeout_ts) {
         if (timeout_ts->tv_sec < 0 || timeout_ts->tv_nsec < 0 ||
             timeout_ts->tv_nsec >= 1000000000L) {

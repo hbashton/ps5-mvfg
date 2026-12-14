@@ -194,6 +194,12 @@ int main(void)
 	if (ready_count != 1 || ready.data.fd != client_fd ||
 	    !(ready.events & EPOLLIN))
 		goto done;
+	struct epoll_event peek;
+	long peek_count = syscall(SYS_epoll_pwait, epoll_fd, &peek, 1, 0,
+				  NULL, sizeof(uint64_t));
+	if (peek_count != 1 || peek.data.fd != client_fd ||
+	    !(peek.events & EPOLLIN))
+		goto done;
 
 	char response[sizeof(response_text)];
 	if (read_exact(client_fd, response, sizeof(response)) != 0 ||
