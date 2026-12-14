@@ -32,6 +32,32 @@ replace_once(
 )
 replace_once(
     source_dir,
+    "meson.build",
+    "config_host_data.set('CONFIG_EPOLL', host_os == 'linux')",
+    """epoll_shim_dep = not_found
+if host_os == 'freebsd'
+  epoll_shim_dep = dependency('epoll-shim', required: true)
+endif
+config_host_data.set('CONFIG_EPOLL', host_os in ['linux', 'freebsd'])""",
+)
+replace_once(
+    source_dir,
+    "meson.build",
+    """config_host_data.set('CONFIG_SIGNALFD', cc.links(osdep_prefix + '''
+  #include <sys/signalfd.h>
+  int main(void) { return signalfd(-1, NULL, SFD_CLOEXEC); }'''))""",
+    """if host_os == 'freebsd'
+  config_host_data.set('CONFIG_SIGNALFD', cc.links(osdep_prefix + '''
+  #include <sys/signalfd.h>
+  int main(void) { return signalfd(-1, NULL, SFD_CLOEXEC); }''', dependencies: [epoll_shim_dep]))
+else
+  config_host_data.set('CONFIG_SIGNALFD', cc.links(osdep_prefix + '''
+  #include <sys/signalfd.h>
+  int main(void) { return signalfd(-1, NULL, SFD_CLOEXEC); }'''))
+endif""",
+)
+replace_once(
+    source_dir,
     "linux-user/syscall_defs.h",
     "abi_long     __unused[3];",
     "abi_long     unused_padding[3];",
@@ -65,6 +91,18 @@ replace_once(
     "gdbstub/user-target.c",
     "#ifdef CONFIG_LINUX\n#include \"linux-user/loader.h\"",
     "#if defined(CONFIG_LINUX) || defined(CONFIG_FREEBSD)\n#include \"linux-user/loader.h\"",
+)
+replace_once(
+    source_dir,
+    "linux-user/meson.build",
+    "linux_user_ss.add(rt)\n",
+    "linux_user_ss.add(rt)\nif host_os == 'freebsd'\n  linux_user_ss.add(epoll_shim_dep)\nendif\n",
+)
+replace_once(
+    source_dir,
+    "meson.build",
+    "util_ss = ss.source_set()\n",
+    "util_ss = ss.source_set()\nif host_os == 'freebsd'\n  util_ss.add(epoll_shim_dep)\nendif\n",
 )
 replace_once(
     source_dir,

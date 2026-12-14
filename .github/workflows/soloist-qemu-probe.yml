@@ -27,11 +27,18 @@ jobs:
           mem: 8192
           cpu: 4
           prepare: |
-            pkg install -y bash git gmake meson ninja pkgconf glib python3
+            pkg install -y bash cmake git gmake meson ninja pkgconf glib python3
           run: |
             set -eu
             repo="$PWD"
+            epoll_src="$(mktemp -d /tmp/epoll-shim.XXXXXX)"
             qemu_src="$(mktemp -d /tmp/qemu-linux-user.XXXXXX)"
+            git clone --filter=blob:none https://github.com/jiixyj/epoll-shim.git "$epoll_src"
+            git -C "$epoll_src" checkout 18159584bb3d17e601b9315a7398ace018251bdc
+            cmake -S "$epoll_src" -B "$epoll_src/build" \
+              -DCMAKE_INSTALL_PREFIX=/usr/local \
+              -DBUILD_TESTING=OFF
+            cmake --build "$epoll_src/build" --target install
             git clone --filter=blob:none https://github.com/qemu/qemu.git "$qemu_src"
             git -C "$qemu_src" checkout 20c0565dea3cafee2ac9f1e9e28b4ee2b1df7746
             python3 "$repo/toolchain/qemu/patch-linux-user-freebsd.py" "$qemu_src"
