@@ -102,7 +102,7 @@ public:
        occurred since the caller took its snapshot. This prevents a delayed
        worker from reopening a gate closed by a newer controller transition. */
     bool set_active_if_unchanged(bool active, std::uint64_t snapshot) noexcept {
-        std::uint64_t current = snapshot;
+        std::uint64_t current = gate_state_.load(std::memory_order_acquire);
         for (;;) {
             if (current != snapshot)
                 return false;
