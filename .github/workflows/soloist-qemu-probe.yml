@@ -9,6 +9,7 @@ on:
       - toolchain/qemu/patch-linux-user-freebsd.py
       - toolchain/qemu/patch-linux-user-freebsd-signals.py
       - toolchain/qemu/linux-user-smoke.S
+      - toolchain/qemu/linux-user-network-smoke.c
   workflow_dispatch:
 
 permissions:
@@ -27,7 +28,11 @@ jobs:
           mkdir -p compat-out
           as --64 -o compat-out/linux-user-smoke.o toolchain/qemu/linux-user-smoke.S
           ld -m elf_x86_64 -static -e _start -o compat-out/linux-user-smoke compat-out/linux-user-smoke.o
+          gcc -O2 -static -pthread -Wall -Wextra -Werror \
+            -o compat-out/linux-user-network-smoke \
+            toolchain/qemu/linux-user-network-smoke.c
           file compat-out/linux-user-smoke
+          file compat-out/linux-user-network-smoke
 
       - name: Stage Linux UAPI headers for FreeBSD host build
         run: |
@@ -77,6 +82,8 @@ jobs:
             gmake -j2 qemu-x86_64
             smoke_output="$(./qemu-x86_64 "$repo/compat-out/linux-user-smoke")"
             test "$smoke_output" = "qemu-linux-user-smoke-ok"
+            network_output="$(./qemu-x86_64 "$repo/compat-out/linux-user-network-smoke")"
+            test "$network_output" = "qemu-linux-user-network-smoke-ok"
             mkdir -p "$repo/compat-out"
             cp qemu-x86_64 "$repo/compat-out/qemu-x86_64-freebsd"
 
