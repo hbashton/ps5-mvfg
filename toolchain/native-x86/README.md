@@ -17,6 +17,9 @@ PS5_PAYLOAD_SDK=/path/to/ps5-payload-sdk \
 
 Run `ps5-linux-native-probe.elf` through the same console ELF loader used for
 GTA6-FM. It writes the result to `/data/gta6-fm/native-x86-probe.log`.
+It reserves 128 MiB of PS5 direct memory (64 MiB guest RAM plus a 64 MiB
+executable region), matching Warp's documented minimum-size executable-memory
+stage; a smaller mapping can report RWX while still faulting when executed.
 
 **Scope:** this is a hardware gate for direct x86 execution, executable direct
 memory, and one Linux syscall trap. It does not load a Linux ELF, provide a

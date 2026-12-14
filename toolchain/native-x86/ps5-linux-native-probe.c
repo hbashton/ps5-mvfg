@@ -28,7 +28,8 @@ int sceKernelMunmap(void *address, size_t length);
 int sceKernelMprotect(const void *address, size_t length, int protection);
 
 #define PROBE_LOG "/data/gta6-fm/native-x86-probe.log"
-#define GUEST_RAM_SIZE (1u * 1024u * 1024u)
+#define GUEST_RAM_SIZE (64u * 1024u * 1024u)
+#define EXEC_CACHE_SIZE (64u * 1024u * 1024u)
 #define DIRECT_ALIGNMENT 0x10000u
 #define DIRECT_MEMORY_TYPE_CPU 12
 #define KERNEL_PROT_RW 0x03
@@ -136,7 +137,7 @@ int main(void)
         0xC3                                      /* ret */
     };
     const size_t message_length = sizeof(message) - 1u;
-    const size_t allocation_size = GUEST_RAM_SIZE;
+    const size_t allocation_size = GUEST_RAM_SIZE + EXEC_CACHE_SIZE;
     FILE *log_file = NULL;
     char captured_output[CAPTURE_CAPACITY];
     int64_t physical_start = -1;
