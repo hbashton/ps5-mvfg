@@ -768,6 +768,78 @@ safe_syscall6(int, epoll_pwait2, int, epfd, struct epoll_event *, events,
               int, maxevents, struct timespec *, timeout_ts,
               const sigset_t *, sigmask, size_t, sigsetsize)'''
     epoll_adapter = r'''#ifdef CONFIG_FREEBSD
+static bool qemu_freebsd_guest_signal_pending(void)
+{
+    return qatomic_read(&get_task_state(thread_cpu)->signal_pending) != 0;
+}
+
+/* epoll-shim blocks inside libc, outside QEMU's safe-syscall signal window.
+ * Poll in bounded slices so a signal arriving just before epoll_wait cannot
+ * leave the guest syscall asleep indefinitely.
+ */
+static int qemu_freebsd_epoll_wait(int epfd, struct epoll_event *events,
+                                   int maxevents, int timeout)
+{
+    struct timespec deadline = {0};
+    bool finite = timeout >= 0;
+
+    if (timeout > 0) {
+        if (clock_gettime(CLOCK_MONOTONIC, &deadline) != 0) {
+            return -1;
+        }
+        deadline.tv_sec += timeout / 1000;
+        deadline.tv_nsec += (long)(timeout % 1000) * 1000000L;
+        if (deadline.tv_nsec >= 1000000000L) {
+            deadline.tv_sec++;
+            deadline.tv_nsec -= 1000000000L;
+        }
+    }
+
+    for (;;) {
+        int wait_ms = 50;
+        int ret;
+
+        if (qemu_freebsd_guest_signal_pending()) {
+            errno = QEMU_ERESTARTSYS;
+            return -1;
+        }
+        if (timeout == 0) {
+            wait_ms = 0;
+        } else if (finite) {
+            struct timespec now;
+            int64_t remaining_ns;
+            uint64_t remaining_ms;
+
+            if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) {
+                return -1;
+            }
+            remaining_ns = (int64_t)(deadline.tv_sec - now.tv_sec) *
+                           1000000000LL + deadline.tv_nsec - now.tv_nsec;
+            if (remaining_ns <= 0) {
+                return 0;
+            }
+            remaining_ms = ((uint64_t)remaining_ns + 999999ULL) / 1000000ULL;
+            wait_ms = remaining_ms < 50 ? (int)remaining_ms : 50;
+        }
+
+        ret = epoll_wait(epfd, events, maxevents, wait_ms);
+        if (ret != 0) {
+            if (ret < 0 && errno == EINTR &&
+                qemu_freebsd_guest_signal_pending()) {
+                errno = QEMU_ERESTARTSYS;
+            }
+            return ret;
+        }
+        if (qemu_freebsd_guest_signal_pending()) {
+            errno = QEMU_ERESTARTSYS;
+            return -1;
+        }
+        if (timeout == 0) {
+            return 0;
+        }
+    }
+}
+
 static int safe_epoll_pwait(int epfd, struct epoll_event *events, int maxevents,
                             int timeout, const sigset_t *sigmask,
                             size_t sigsetsize)
@@ -777,7 +849,7 @@ static int safe_epoll_pwait(int epfd, struct epoll_event *events, int maxevents,
         return -1;
     }
     (void)sigsetsize;
-    return epoll_wait(epfd, events, maxevents, timeout);
+    return qemu_freebsd_epoll_wait(epfd, events, maxevents, timeout);
 }
 
 static int safe_epoll_pwait2(int epfd, struct epoll_event *events,
@@ -806,7 +878,7 @@ static int safe_epoll_pwait2(int epfd, struct epoll_event *events,
             timeout_ms = timeout_ns > INT_MAX ? INT_MAX : (int)timeout_ns;
         }
     }
-    return epoll_wait(epfd, events, maxevents, timeout_ms);
+    return qemu_freebsd_epoll_wait(epfd, events, maxevents, timeout_ms);
 }
 #else
 ''' + epoll + r'''

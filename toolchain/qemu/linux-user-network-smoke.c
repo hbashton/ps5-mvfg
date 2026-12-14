@@ -20,8 +20,74 @@
 
 static int listener_fd = -1;
 static int futex_word;
+static volatile sig_atomic_t signal_seen;
 static const char request_text[] = "connect-smoke";
 static const char response_text[] = "ok";
+
+struct signal_context {
+	pthread_t target;
+	int result;
+};
+
+static void note_signal(int signal_number)
+{
+	(void)signal_number;
+	signal_seen = 1;
+}
+
+static void *interrupt_epoll_wait(void *opaque)
+{
+	struct signal_context *context = opaque;
+	const struct timespec delay = { .tv_sec = 0, .tv_nsec = 50000000 };
+	(void)nanosleep(&delay, NULL);
+	context->result = pthread_kill(context->target, SIGUSR1);
+	return NULL;
+}
+
+static int check_epoll_signal_interrupt(void)
+{
+	struct sigaction action;
+	struct sigaction previous_action;
+	struct epoll_event event;
+	struct signal_context context = { .target = pthread_self(), .result = -1 };
+	pthread_t signaler;
+	int epoll_fd = -1;
+	int signaler_started = 0;
+	int wait_result;
+	int wait_errno;
+
+	memset(&action, 0, sizeof(action));
+	action.sa_handler = note_signal;
+	sigemptyset(&action.sa_mask);
+	if (sigaction(SIGUSR1, &action, &previous_action) != 0)
+		return -1;
+	signal_seen = 0;
+	epoll_fd = epoll_create1(EPOLL_CLOEXEC);
+	if (epoll_fd < 0)
+		goto fail;
+	if (pthread_create(&signaler, NULL, interrupt_epoll_wait, &context) != 0)
+		goto fail;
+	signaler_started = 1;
+	errno = 0;
+	wait_result = epoll_wait(epoll_fd, &event, 1, 1000);
+	wait_errno = errno;
+	if (pthread_join(signaler, NULL) != 0)
+		goto fail;
+	signaler_started = 0;
+	close(epoll_fd);
+	if (sigaction(SIGUSR1, &previous_action, NULL) != 0)
+		return -1;
+	return wait_result == -1 && wait_errno == EINTR && context.result == 0 &&
+	       signal_seen ? 0 : -1;
+
+fail:
+	if (signaler_started)
+		(void)pthread_join(signaler, NULL);
+	if (epoll_fd >= 0)
+		close(epoll_fd);
+	(void)sigaction(SIGUSR1, &previous_action, NULL);
+	return -1;
+}
 
 static void *wake_futex_waiter(void *unused)
 {
@@ -152,6 +218,8 @@ int main(void)
 	if (check_futex_wait_wake() != 0)
 		goto done;
 	if (check_guest_compat() != 0)
+		goto done;
+	if (check_epoll_signal_interrupt() != 0)
 		goto done;
 	memset(&address, 0, sizeof(address));
 	address.sin_family = AF_INET;

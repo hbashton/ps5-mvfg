@@ -12,11 +12,40 @@ _start:
     cmp $16, %rax
     jne fail
 
-    /* Open the current directory for getdents64. */
+    /* Open the current directory and exercise a one-entry Linux buffer. */
     mov $257, %eax             /* openat */
     mov $-100, %edi            /* AT_FDCWD */
     lea dot_path(%rip), %rsi
     mov $0x90000, %edx         /* O_DIRECTORY | O_CLOEXEC */
+    xor %r10d, %r10d
+    syscall
+    cmp $-4095, %rax
+    jae fail
+    mov %eax, %r12d
+
+    mov $217, %eax             /* getdents64 */
+    mov %r12d, %edi
+    lea dir_buffer(%rip), %rsi
+    mov $24, %edx
+    syscall
+    cmp $24, %rax
+    jne fail
+    cmpw $24, 16(%rsi)         /* one x86_64 Linux dirent64 record */
+    jne fail
+    cmpb $'.', 19(%rsi)
+    jne fail
+    cmpb $0, 20(%rsi)
+    jne fail
+
+    mov $3, %eax               /* close */
+    mov %r12d, %edi
+    syscall
+
+    /* Reopen for the large-buffer and legacy-dirent cases. */
+    mov $257, %eax             /* openat */
+    mov $-100, %edi
+    lea dot_path(%rip), %rsi
+    mov $0x90000, %edx
     xor %r10d, %r10d
     syscall
     cmp $-4095, %rax
@@ -49,7 +78,7 @@ _start:
     mov %r12d, %edi
     syscall
 
-    /* Open again so both guest dirent layouts see a nonempty directory. */
+    /* Open again so the legacy dirent layout also sees a nonempty directory. */
     mov $257, %eax             /* openat */
     mov $-100, %edi
     lea dot_path(%rip), %rsi
