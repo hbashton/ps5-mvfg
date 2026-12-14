@@ -16,6 +16,53 @@ permissions:
   contents: read
 
 jobs:
+  ps5-sdk-compiler-probe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Check out GTA6-FM sources
+        uses: actions/checkout@v4
+
+      - name: Download and verify PS5 SDK v0.50
+        run: |
+          set -eu
+          archive="$RUNNER_TEMP/ps5-payload-sdk-v0.50.zip"
+          curl --fail --location --retry 3 \
+            https://github.com/ps5-payload-dev/sdk/releases/download/v0.50/ps5-payload-sdk.zip \
+            --output "$archive"
+          echo '2993a69e52fea04a32bf1753318fc60b3f918ab635bdf946870e7d1849557bb2  '"$archive" | sha256sum --check
+          mkdir -p "$RUNNER_TEMP/ps5-sdk"
+          unzip -q "$archive" -d "$RUNNER_TEMP/ps5-sdk"
+          test -x "$RUNNER_TEMP/ps5-sdk/ps5-payload-sdk/bin/prospero-clang"
+
+      - name: Compile and inspect a PS5 SDK ELF
+        run: |
+          set -eu
+          sdk="$RUNNER_TEMP/ps5-sdk/ps5-payload-sdk"
+          "$sdk/bin/clang" -target x86_64-sie-ps5 -dM -E -x c /dev/null \
+            | sort > "$RUNNER_TEMP/ps5-compiler-predefines.txt"
+          grep -E '^#define (__FreeBSD__|__ORBIS__|__PS5__)' \
+            "$RUNNER_TEMP/ps5-compiler-predefines.txt" || true
+          cat > "$RUNNER_TEMP/ps5-elf-probe.c" <<'EOF'
+          #include <sys/utsname.h>
+          int main(void) { struct utsname value; return (int)sizeof(value) == 0; }
+          EOF
+          "$sdk/bin/prospero-clang" -Wall -Wextra -Werror \
+            "$RUNNER_TEMP/ps5-elf-probe.c" -o "$RUNNER_TEMP/ps5-elf-probe.elf"
+          readelf -h "$RUNNER_TEMP/ps5-elf-probe.elf" | tee "$RUNNER_TEMP/ps5-elf-header.txt"
+          grep -F 'Class:                             ELF64' "$RUNNER_TEMP/ps5-elf-header.txt"
+          grep -F 'Machine:                           Advanced Micro Devices X86-64' "$RUNNER_TEMP/ps5-elf-header.txt"
+
+      - name: Upload PS5 SDK compiler probe
+        uses: actions/upload-artifact@v4
+        with:
+          name: ps5-sdk-compiler-probe-${{ github.sha }}
+          if-no-files-found: error
+          path: |
+            ${{ runner.temp }}/ps5-elf-probe.elf
+            ${{ runner.temp }}/ps5-compiler-predefines.txt
+            ${{ runner.temp }}/ps5-elf-header.txt
+
   qemu-linux-user-freebsd:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
