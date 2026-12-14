@@ -69,6 +69,12 @@ replace_once(
 replace_once(
     source_dir,
     "linux-user/elfload.c",
+    '#include "qemu/osdep.h"\n#include <sys/param.h>\n',
+    '#include "qemu/osdep.h"\n#include <sys/param.h>\n#if defined(CONFIG_FREEBSD) && !defined(MAP_FIXED_NOREPLACE)\n#define MAP_FIXED_NOREPLACE (MAP_FIXED | MAP_EXCL)\n#endif\n',
+)
+replace_once(
+    source_dir,
+    "linux-user/elfload.c",
     "#include <sys/prctl.h>\n#include <sys/resource.h>",
     "#ifdef CONFIG_LINUX\n#include <sys/prctl.h>\n#endif\n#include <sys/resource.h>",
 )
