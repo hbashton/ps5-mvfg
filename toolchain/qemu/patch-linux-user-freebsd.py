@@ -26,6 +26,18 @@ replace_once(
 )
 replace_once(
     source_dir,
+    "linux-user/main.c",
+    "#include <sys/shm.h>\n#ifdef CONFIG_LINUX\n#include <linux/binfmts.h>\n#endif",
+    "#include <sys/shm.h>\n#ifdef CONFIG_FREEBSD\nextern char **environ;\n#endif\n#ifdef CONFIG_LINUX\n#include <linux/binfmts.h>\n#endif",
+)
+replace_once(
+    source_dir,
+    "linux-user/main.c",
+    "ts->ts_tid = (pid_t)syscall(SYS_gettid);",
+    "ts->ts_tid = qemu_get_thread_id();",
+)
+replace_once(
+    source_dir,
     "configure",
     '        if [ "$host_os" = linux ]; then\n            linux_user=yes',
     '        if [ "$host_os" = linux ] || [ "$host_os" = freebsd ]; then\n            linux_user=yes',
