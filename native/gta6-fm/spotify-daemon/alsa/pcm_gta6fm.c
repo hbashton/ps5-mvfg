@@ -590,6 +590,7 @@ SND_PCM_PLUGIN_DEFINE_FUNC(gta6fm)
 	pcm->io.version = SND_PCM_IOPLUG_VERSION;
 	pcm->io.name = "GTA6-FM Soloist PCM bridge";
 	pcm->io.flags = SND_PCM_IOPLUG_FLAG_MONOTONIC;
+	pcm->io.mmap_rw = 1;
 	pcm->io.poll_fd = pcm->space_fd;
 	pcm->io.poll_events = POLLIN;
 	pcm->io.callback = &callbacks;
@@ -602,10 +603,14 @@ SND_PCM_PLUGIN_DEFINE_FUNC(gta6fm)
 		return result;
 	}
 
-	const unsigned int access = SND_PCM_ACCESS_RW_INTERLEAVED;
+	const unsigned int access[] = {
+		SND_PCM_ACCESS_MMAP_INTERLEAVED,
+		SND_PCM_ACCESS_RW_INTERLEAVED
+	};
 	const unsigned int format = SND_PCM_FORMAT_S16_LE;
 	result = snd_pcm_ioplug_set_param_list(&pcm->io,
-		SND_PCM_IOPLUG_HW_ACCESS, 1, &access);
+		SND_PCM_IOPLUG_HW_ACCESS,
+		(unsigned int)(sizeof(access) / sizeof(access[0])), access);
 	if (result >= 0)
 		result = snd_pcm_ioplug_set_param_list(&pcm->io,
 			SND_PCM_IOPLUG_HW_FORMAT, 1, &format);
@@ -615,6 +620,17 @@ SND_PCM_PLUGIN_DEFINE_FUNC(gta6fm)
 	if (result >= 0)
 		result = snd_pcm_ioplug_set_param_minmax(&pcm->io,
 			SND_PCM_IOPLUG_HW_RATE, 44100, 44100);
+	if (result >= 0)
+		result = snd_pcm_ioplug_set_param_minmax(&pcm->io,
+			SND_PCM_IOPLUG_HW_PERIODS, 2, 8);
+	if (result >= 0)
+		result = snd_pcm_ioplug_set_param_minmax(&pcm->io,
+			SND_PCM_IOPLUG_HW_PERIOD_BYTES, 1024,
+			G6SP_RING_FRAMES * 4u);
+	if (result >= 0)
+		result = snd_pcm_ioplug_set_param_minmax(&pcm->io,
+			SND_PCM_IOPLUG_HW_BUFFER_BYTES, 2048,
+			G6SP_RING_FRAMES * 4u);
 	if (result >= 0)
 		result = pthread_create(&pcm->worker, NULL, network_worker, pcm);
 	if (result < 0 || result > 0) {
