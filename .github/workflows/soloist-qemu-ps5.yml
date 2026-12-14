@@ -144,8 +144,6 @@ jobs:
           git clone --filter=blob:none https://github.com/qemu/qemu.git "$qemu_src"
           git -C "$qemu_src" checkout 20c0565dea3cafee2ac9f1e9e28b4ee2b1df7746
           python3 toolchain/qemu/patch-linux-user-freebsd.py "$qemu_src"
-          python3 toolchain/qemu/patch-qemu-unused-endian-include-ps5.py "$qemu_src/linux-user/syscall.c"
-          python3 toolchain/qemu/patch-qemu-unused-endian-include-ps5.py "$qemu_src/linux-user/syscall.c"
           python3 toolchain/qemu/patch-qemu-inotify-uapi.py "$qemu_src/linux-user/fd-trans.c"
           python3 toolchain/qemu/patch-qemu-inotify-uapi.py "$qemu_src/linux-user/fd-trans.c"
           python3 toolchain/qemu/patch-qemu-mmap-min-addr-ps5.py "$qemu_src/common-user/mmap-min-addr.c"
@@ -158,6 +156,7 @@ jobs:
           grep -Fq 'clock_gettime(CLOCK_MONOTONIC, &bt)' "$qemu_src/linux-user/main.c"
           grep -Fq 'O_RDONLY | O_CLOEXEC | O_NOFOLLOW' "$qemu_src/linux-user/main.c"
           test "$(grep -Fc 'GTA6-FM: run the console-local PipeWire and Soloist modes.' "$qemu_src/linux-user/main.c")" -eq 1
+          test -f "$GITHUB_WORKSPACE/toolchain/qemu/ps5-compat/endian.h"
           mkdir "$qemu_src/build"
           cd "$qemu_src/build"
           compat_flags='-Wl,--wrap=mmap -Wl,--wrap=munmap -Wl,--wrap=getcontext -Wl,--wrap=makecontext -Wl,--wrap=swapcontext'
@@ -182,7 +181,7 @@ jobs:
             --disable-vnc \
             --disable-curses \
             --disable-werror \
-            --extra-cflags="-I$prefix/include -I$uapi -I$uapi/x86_64-linux-gnu" \
+            --extra-cflags="-I$GITHUB_WORKSPACE/toolchain/qemu/ps5-compat -I$prefix/include -I$uapi -I$uapi/x86_64-linux-gnu" \
             --extra-ldflags="-L$prefix/lib -lps5compat $compat_flags"
           ninja -v qemu-x86_64 2>&1 | tee "$RUNNER_TEMP/qemu-ps5-build.log"
           cp qemu-x86_64 "$RUNNER_TEMP/qemu-x86_64-ps5.elf"
@@ -204,7 +203,7 @@ jobs:
             echo 'QEMU PS5 mmap-min-addr fallback from GTA6-FM revision '"$(git rev-parse HEAD)"
             echo 'QEMU PS5 inotify UAPI types patch from GTA6-FM revision '"$(git rev-parse HEAD)"
             echo 'QEMU PS5 CLOCK_BOOTTIME compatibility patch from GTA6-FM revision '"$(git rev-parse HEAD)"
-            echo 'QEMU PS5 unused endian.h include patch from GTA6-FM revision '"$(git rev-parse HEAD)"
+            echo 'QEMU PS5 endian.h to sys/endian.h compatibility shim from GTA6-FM revision '"$(git rev-parse HEAD)"
             echo 'PS5 SDK https://github.com/ps5-payload-dev/sdk/releases/tag/v0.50 sha256=2993a69e52fea04a32bf1753318fc60b3f918ab635bdf946870e7d1849557bb2'
           } > "$RUNNER_TEMP/qemu-ps5-source-manifest.txt"
           sha256sum "$RUNNER_TEMP/qemu-x86_64-ps5.elf" > "$RUNNER_TEMP/qemu-ps5-sha256.txt"
