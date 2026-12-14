@@ -149,6 +149,7 @@ jobs:
             cd "$qemu_src/build"
             ../configure \
               --extra-cflags="-I/usr/local/include -I$repo/compat-out/uapi/usr/include -I$repo/compat-out/uapi/usr/include/x86_64-linux-gnu" \
+              --extra-ldflags="-L/usr/local/lib" \
               --enable-linux-user \
               --target-list=x86_64-linux-user \
               --disable-system \
