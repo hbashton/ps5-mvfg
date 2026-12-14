@@ -36,23 +36,23 @@ sudo chroot "$rootfs" env DEBIAN_FRONTEND=noninteractive \
 sudo chroot "$rootfs" update-ca-certificates
 
 make -C "$repo/native/gta6-fm/spotify-daemon/alsa"
-install -D -m 0755 \
+sudo install -D -m 0755 \
     "$repo/native/gta6-fm/spotify-daemon/alsa/build/libasound_module_pcm_gta6fm.so" \
     "$rootfs/opt/gta6fm/alsa-lib/libasound_module_pcm_gta6fm.so"
-install -D -m 0644 \
+sudo install -D -m 0644 \
     "$repo/native/gta6-fm/spotify-daemon/ps5/pipewire.conf" \
     "$rootfs/opt/gta6fm/pipewire/pipewire.conf"
-install -D -m 0644 \
+sudo install -D -m 0644 \
     "$repo/native/gta6-fm/spotify-daemon/alsa/asound.conf" \
     "$rootfs/opt/gta6fm/asound.conf"
-mkdir -p "$rootfs/opt/spotify"
-cat > "$rootfs/opt/spotify/README.txt" <<'EOF'
+sudo mkdir -p "$rootfs/opt/spotify"
+sudo tee "$rootfs/opt/spotify/README.txt" >/dev/null <<'EOF'
 Place Spotify's official Soloist Linux x86-64 executable here as `soloist`.
 This rootfs intentionally does not contain the proprietary Soloist binary or
 the user's Spotify developer API key.
 EOF
 
-cat > "$rootfs/etc/resolv.conf" <<'EOF'
+sudo tee "$rootfs/etc/resolv.conf" >/dev/null <<'EOF'
 # Replace these with DNS servers reachable from the PS5 network if needed.
 nameserver 1.1.1.1
 nameserver 8.8.8.8
