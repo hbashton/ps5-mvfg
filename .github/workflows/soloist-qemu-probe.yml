@@ -163,9 +163,10 @@ jobs:
             gmake -j2 qemu-x86_64
             smoke_status=0
             smoke_output="$(./qemu-x86_64 "$repo/compat-out/linux-user-smoke" 2>&1)" || smoke_status=$?
+            smoke_expected="$(printf 'signal-handler-entered\nqemu-linux-user-smoke-ok')"
             printf 'Linux smoke exit=%s output=%s\n' "$smoke_status" "$smoke_output"
-            if test "$smoke_status" -ne 0 || test "$smoke_output" != "qemu-linux-user-smoke-ok"; then
-              ./qemu-x86_64 -strace "$repo/compat-out/linux-user-smoke" || true
+            if test "$smoke_status" -ne 0 || test "$smoke_output" != "$smoke_expected"; then
+              ./qemu-x86_64 -d signal -strace "$repo/compat-out/linux-user-smoke" || true
               exit 1
             fi
             network_status=0

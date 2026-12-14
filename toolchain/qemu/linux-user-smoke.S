@@ -118,11 +118,21 @@ _start:
 
 sigill_handler:
     cmp $4, %edi
-    jne fail
+    jne bad_signal
+    mov $1, %eax
+    mov $2, %edi
+    lea handler_marker(%rip), %rsi
+    mov $handler_marker_len, %edx
+    syscall
     mov $1, %eax
     mov $1, %edi
     lea success(%rip), %rsi
     mov $success_len, %edx
+    syscall
+
+bad_signal:
+    mov $60, %eax
+    mov $2, %edi
     syscall
     mov $60, %eax
     xor %edi, %edi
@@ -142,6 +152,9 @@ fail:
 success:
     .ascii "qemu-linux-user-smoke-ok\n"
 success_len = . - success
+handler_marker:
+    .ascii "signal-handler-entered\n"
+handler_marker_len = . - handler_marker
 
 .section .data
 .align 8
