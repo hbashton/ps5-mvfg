@@ -27,6 +27,18 @@ static void source_switch_discards_old_pcm() {
     for (auto sample : out) assert(sample == 22);
 }
 
+static void stale_gate_snapshot_cannot_reopen_after_pause_flush() {
+    PcmBlockRing ring;
+    ring.set_active(true);
+    const std::uint64_t stale_snapshot = ring.gate_snapshot();
+
+    ring.set_active(false);
+    ring.flush();
+
+    assert(!ring.set_active_if_unchanged(true, stale_snapshot));
+    assert(!ring.active());
+}
+
 static void flush_discards_a_partially_consumed_block() {
     PcmBlockRing ring;
     ring.set_active(true);
@@ -260,6 +272,7 @@ static void soloist_wire_rejects_duplicate_sequences_and_bad_audio_sizes() {
 
 int main() {
     source_switch_discards_old_pcm();
+    stale_gate_snapshot_cannot_reopen_after_pause_flush();
     flush_discards_a_partially_consumed_block();
     ring_wraps_without_losing_order();
     ring_accepts_unaligned_decoder_output();

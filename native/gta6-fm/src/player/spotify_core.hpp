@@ -19,9 +19,10 @@ public:
     static constexpr std::uint32_t kFramesPerBlock = 4096;
 
     bool push(const void *samples, std::size_t frames) noexcept {
-        if (!samples || !frames || !active_.load(std::memory_order_acquire))
+        const std::uint64_t gate = gate_state_.load(std::memory_order_acquire);
+        if (!samples || !frames || !(gate & 1u))
             return false;
-        const std::uint32_t generation = generation_.load(std::memory_order_acquire);
+        const std::uint64_t generation = gate >> 1;
         const std::uint32_t head = head_.load(std::memory_order_relaxed);
         const std::uint32_t tail = tail_.load(std::memory_order_acquire);
         const std::size_t needed = 1 + (frames - 1) / kFramesPerBlock;
@@ -54,8 +55,8 @@ public:
             if (tail == head)
                 break;
             Block &block = blocks_[tail % kSlots];
-            const bool current = active_.load(std::memory_order_acquire) &&
-                block.generation == generation_.load(std::memory_order_acquire);
+            const std::uint64_t gate = gate_state_.load(std::memory_order_acquire);
+            const bool current = (gate & 1u) && block.generation == (gate >> 1);
             if (!current || consumer_offset_ >= block.frames) {
                 consumer_offset_ = 0;
                 tail_.store(tail + 1u, std::memory_order_release);
@@ -67,6 +68,13 @@ public:
                         samples + copied * 2);
             copied += count;
             consumer_offset_ += static_cast<std::uint32_t>(count);
+            if (gate_state_.load(std::memory_order_acquire) != gate) {
+                /* A source/pause transition raced this read. The caller has not
+                   submitted this buffer to the sink yet, so suppress the stale
+                   portion and let the next read observe the new generation. */
+                std::fill_n(samples, copied * 2, 0);
+                return 0;
+            }
             if (consumer_offset_ == block.frames) {
                 consumer_offset_ = 0;
                 tail_.store(tail + 1u, std::memory_order_release);
@@ -78,37 +86,67 @@ public:
     /* Source control may run outside the audio consumer. Only update atomics
        here; pop() owns tail_ and consumer_offset_ and discards stale blocks. */
     void set_active(bool active) noexcept {
-        const bool old = active_.exchange(active, std::memory_order_acq_rel);
-        if (old == active)
-            return;
-        generation_.fetch_add(1u, std::memory_order_acq_rel);
+        std::uint64_t current = gate_state_.load(std::memory_order_acquire);
+        for (;;) {
+            if (static_cast<bool>(current & 1u) == active)
+                return;
+            const std::uint64_t next = (((current >> 1) + 1u) << 1) |
+                (active ? 1u : 0u);
+            if (gate_state_.compare_exchange_weak(current, next,
+                    std::memory_order_acq_rel, std::memory_order_acquire))
+                return;
+        }
+    }
+
+    /* Apply a computed gate only if no source, pause, or flush transition has
+       occurred since the caller took its snapshot. This prevents a delayed
+       worker from reopening a gate closed by a newer controller transition. */
+    bool set_active_if_unchanged(bool active, std::uint64_t snapshot) noexcept {
+        std::uint64_t current = snapshot;
+        for (;;) {
+            if (current != snapshot)
+                return false;
+            if (static_cast<bool>(current & 1u) == active)
+                return true;
+            const std::uint64_t next = (((current >> 1) + 1u) << 1) |
+                (active ? 1u : 0u);
+            if (gate_state_.compare_exchange_weak(current, next,
+                    std::memory_order_acq_rel, std::memory_order_acquire))
+                return true;
+        }
     }
 
     /* Generation-based flush does not touch consumer-owned indices. */
     void flush() noexcept {
-        generation_.fetch_add(1u, std::memory_order_acq_rel);
+        gate_state_.fetch_add(2u, std::memory_order_acq_rel);
     }
 
     /* Producer-side invalidation for CSpot seek/track-flush events. It never
        touches consumer-owned state; the consumer drops the tagged old blocks. */
     void invalidate() noexcept {
-        generation_.fetch_add(1u, std::memory_order_acq_rel);
+        gate_state_.fetch_add(2u, std::memory_order_acq_rel);
     }
 
-    bool active() const noexcept { return active_.load(std::memory_order_acquire); }
+    std::uint64_t gate_snapshot() const noexcept {
+        return gate_state_.load(std::memory_order_acquire);
+    }
+
+    bool active() const noexcept {
+        return (gate_state_.load(std::memory_order_acquire) & 1u) != 0;
+    }
 
 private:
     struct Block {
         std::array<std::int16_t, kFramesPerBlock * 2> samples{};
         std::uint32_t frames = 0;
-        std::uint32_t generation = 0;
+        std::uint64_t generation = 0;
     };
 
     std::array<Block, kSlots> blocks_{};
     alignas(64) std::atomic<std::uint32_t> head_{0}; // producer-owned
     alignas(64) std::atomic<std::uint32_t> tail_{0}; // consumer-owned
-    std::atomic<std::uint32_t> generation_{0};
-    std::atomic<bool> active_{false};
+    /* Bit zero is active; upper bits are the generation, updated atomically. */
+    std::atomic<std::uint64_t> gate_state_{0};
     std::uint32_t consumer_offset_ = 0;
 };
 

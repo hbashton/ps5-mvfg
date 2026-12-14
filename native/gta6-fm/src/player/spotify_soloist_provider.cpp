@@ -834,7 +834,9 @@ private:
     }
 
     bool audio_allowed() const noexcept {
-        return ws_alive_.load(std::memory_order_acquire) &&
+        return desired_active_.load(std::memory_order_acquire) &&
+            !desired_paused_.load(std::memory_order_acquire) &&
+            ws_alive_.load(std::memory_order_acquire) &&
             logged_in_.load(std::memory_order_acquire) &&
             pcm_connected_.load(std::memory_order_acquire) &&
             pause_state_.audio_allowed() &&
@@ -843,8 +845,20 @@ private:
     }
 
     void apply_ring_gate() noexcept {
-        const bool allowed = audio_allowed();
-        ring_.set_active(allowed);
+        bool stable = false;
+        for (unsigned attempt = 0; attempt < 8; ++attempt) {
+            const std::uint64_t snapshot = ring_.gate_snapshot();
+            const bool allowed = audio_allowed();
+            if (!ring_.set_active_if_unchanged(allowed, snapshot))
+                continue;
+            if (allowed != audio_allowed())
+                continue;
+            stable = true;
+            break;
+        }
+        if (!stable)
+            ring_.set_active(false);
+        const bool allowed = stable && ring_.active();
         const bool previous = last_audio_gate_open_.exchange(
             allowed, std::memory_order_acq_rel);
         if (previous != allowed && pcm_sample_seen_.load(std::memory_order_acquire)) {
