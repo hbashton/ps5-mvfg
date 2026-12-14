@@ -26,6 +26,97 @@ def replace_all(root: Path, relative: str, old: str, new: str, expected: int) ->
     path.write_text(source.replace(old, new), encoding="utf-8", newline="\n")
 
 
+def wrap_between(
+    root: Path, relative: str, start: str, end: str, prefix: str, suffix: str
+) -> None:
+    path = root / relative
+    source = path.read_text(encoding="utf-8")
+    if source.count(start) != 1 or source.count(end) != 1:
+        raise SystemExit(f"expected one guarded QEMU region in {relative}")
+    begin = source.index(start)
+    finish = source.index(end)
+    if finish <= begin:
+        raise SystemExit(f"invalid guarded QEMU region in {relative}")
+    source = source[:begin] + prefix + source[begin:finish] + suffix + source[finish:]
+    path.write_text(source, encoding="utf-8", newline="\n")
+
+
+def stub_freebsd_sysv_dispatch(root: Path) -> None:
+    path = root / "linux-user/syscall.c"
+    source = path.read_text(encoding="utf-8")
+    start = "#ifdef TARGET_NR_ipc\n    case TARGET_NR_ipc:"
+    end = "#ifdef TARGET_NR_shmdt\n    case TARGET_NR_shmdt:\n        return target_shmdt(arg1);\n#endif"
+    if source.count(start) != 1 or source.count(end) != 1:
+        raise SystemExit("expected one QEMU SysV IPC dispatch block")
+    begin = source.index(start)
+    finish = source.index(end) + len(end)
+    if finish <= begin:
+        raise SystemExit("invalid QEMU SysV IPC dispatch block")
+    original = source[begin:finish]
+    stubs = """#ifdef CONFIG_FREEBSD
+#ifdef TARGET_NR_ipc
+    case TARGET_NR_ipc:
+        return -TARGET_ENOSYS;
+#endif
+#ifdef TARGET_NR_semget
+    case TARGET_NR_semget:
+        return -TARGET_ENOSYS;
+#endif
+#ifdef TARGET_NR_semop
+    case TARGET_NR_semop:
+        return -TARGET_ENOSYS;
+#endif
+#ifdef TARGET_NR_semtimedop
+    case TARGET_NR_semtimedop:
+        return -TARGET_ENOSYS;
+#endif
+#ifdef TARGET_NR_semtimedop_time64
+    case TARGET_NR_semtimedop_time64:
+        return -TARGET_ENOSYS;
+#endif
+#ifdef TARGET_NR_semctl
+    case TARGET_NR_semctl:
+        return -TARGET_ENOSYS;
+#endif
+#ifdef TARGET_NR_msgctl
+    case TARGET_NR_msgctl:
+        return -TARGET_ENOSYS;
+#endif
+#ifdef TARGET_NR_msgget
+    case TARGET_NR_msgget:
+        return -TARGET_ENOSYS;
+#endif
+#ifdef TARGET_NR_msgrcv
+    case TARGET_NR_msgrcv:
+        return -TARGET_ENOSYS;
+#endif
+#ifdef TARGET_NR_msgsnd
+    case TARGET_NR_msgsnd:
+        return -TARGET_ENOSYS;
+#endif
+#ifdef TARGET_NR_shmget
+    case TARGET_NR_shmget:
+        return -TARGET_ENOSYS;
+#endif
+#ifdef TARGET_NR_shmctl
+    case TARGET_NR_shmctl:
+        return -TARGET_ENOSYS;
+#endif
+#ifdef TARGET_NR_shmat
+    case TARGET_NR_shmat:
+        return -TARGET_ENOSYS;
+#endif
+#ifdef TARGET_NR_shmdt
+    case TARGET_NR_shmdt:
+        return -TARGET_ENOSYS;
+#endif
+#else
+"""
+    replacement = stubs + original + "\n#endif /* CONFIG_FREEBSD */"
+    source = source[:begin] + replacement + source[finish:]
+    path.write_text(source, encoding="utf-8", newline="\n")
+
+
 if len(sys.argv) != 2:
     raise SystemExit("usage: patch-linux-user-freebsd.py QEMU_SOURCE_DIR")
 
@@ -349,13 +440,6 @@ struct in_pktinfo {
 #ifndef UIO_MAXIOV
 #define UIO_MAXIOV 1024
 #endif
-/* FreeBSD's user-visible ipc_perm uses key/seq, and seminfo is kernel-only. */
-#define QEMU_HOST_IPC_KEY(ip) ((ip)->key)
-#define QEMU_HOST_IPC_SEQ(ip) ((ip)->seq)
-struct seminfo {
-    int semmap, semmni, semmns, semmnu, semmsl;
-    int semopm, semume, semusz, semvmx, semaem;
-};
 #endif""",
 )
 replace_all(
@@ -372,38 +456,41 @@ replace_all(
     "\n        break;\n#endif\n    case SOL_IPV6:",
     2,
 )
-replace_all(
-    source_dir,
-    "linux-user/syscall.c",
-    "host_ip->__key",
-    "QEMU_HOST_IPC_KEY(host_ip)",
-    2,
-)
-replace_all(
-    source_dir,
-    "linux-user/syscall.c",
-    "host_ip->__seq",
-    "QEMU_HOST_IPC_SEQ(host_ip)",
-    4,
-)
 replace_once(
     source_dir,
     "linux-user/syscall.c",
-    "\tcase IPC_INFO:\n\tcase SEM_INFO:\n            arg.__buf = &seminfo;\n            ret = get_errno(semctl(semid, semnum, cmd, arg));\n            err = host_to_target_seminfo(target_su.__buf, &seminfo);\n            if (err)\n                return err;\n            break;",
-    "\tcase IPC_INFO:\n\tcase SEM_INFO:\n#ifdef CONFIG_FREEBSD\n            ret = -TARGET_ENOSYS;\n#else\n            arg.__buf = &seminfo;\n            ret = get_errno(semctl(semid, semnum, cmd, arg));\n            if (ret >= 0) {\n                err = host_to_target_seminfo(target_su.__buf, &seminfo);\n                if (err)\n                    return err;\n            }\n#endif\n            break;",
+    "            ret = get_errno(getsockopt(sockfd, level, optname, &val, &lv));\n            goto write_ret;\n            break;",
+    """            ret = get_errno(getsockopt(sockfd, level, optname, &val, &lv));
+            if (ret < 0)
+                return ret;
+            if (!optval_addr) {
+                len = 0;
+            } else if (len < sizeof(int) && len > 0 && val >= 0 && val < 255) {
+                len = 1;
+                if (put_user_u8(val, optval_addr)) {
+                    return -TARGET_EFAULT;
+                }
+            } else {
+                if (len > sizeof(int))
+                    len = sizeof(int);
+                if (put_user_u32(val, optval_addr)) {
+                    return -TARGET_EFAULT;
+                }
+            }
+            if (put_user_u32(len, optlen)) {
+                return -TARGET_EFAULT;
+            }
+            break;""",
 )
-replace_once(
+wrap_between(
     source_dir,
     "linux-user/syscall.c",
-    "    case IPC_INFO:\n    case MSG_INFO:\n        ret = get_errno(msgctl(msgid, cmd, (struct msqid_ds *)&msginfo));\n        if (host_to_target_msginfo(ptr, &msginfo))\n            return -TARGET_EFAULT;\n        break;",
-    "    case IPC_INFO:\n    case MSG_INFO:\n#ifdef CONFIG_FREEBSD\n        ret = -TARGET_ENOSYS;\n#else\n        ret = get_errno(msgctl(msgid, cmd, (struct msqid_ds *)&msginfo));\n        if (ret >= 0 && host_to_target_msginfo(ptr, &msginfo))\n            return -TARGET_EFAULT;\n#endif\n        break;",
+    "#ifndef TARGET_SEMID64_DS\n/* asm-generic version of this struct */",
+    "/* kernel structure types definitions */",
+    "#ifndef CONFIG_FREEBSD\n",
+    "#endif /* !CONFIG_FREEBSD: SysV IPC host layouts are not Linux compatible */\n\n",
 )
-replace_once(
-    source_dir,
-    "linux-user/syscall.c",
-    "    case IPC_INFO:\n        ret = get_errno(shmctl(shmid, cmd, (struct shmid_ds *)&shminfo));\n        if (host_to_target_shminfo(buf, &shminfo))\n            return -TARGET_EFAULT;\n        break;\n    case SHM_INFO:\n        ret = get_errno(shmctl(shmid, cmd, (struct shmid_ds *)&shm_info));\n        if (host_to_target_shm_info(buf, &shm_info))\n            return -TARGET_EFAULT;\n        break;",
-    "    case IPC_INFO:\n#ifdef CONFIG_FREEBSD\n        ret = -TARGET_ENOSYS;\n#else\n        ret = get_errno(shmctl(shmid, cmd, (struct shmid_ds *)&shminfo));\n        if (ret >= 0 && host_to_target_shminfo(buf, &shminfo))\n            return -TARGET_EFAULT;\n#endif\n        break;\n    case SHM_INFO:\n#ifdef CONFIG_FREEBSD\n        ret = -TARGET_ENOSYS;\n#else\n        ret = get_errno(shmctl(shmid, cmd, (struct shmid_ds *)&shm_info));\n        if (ret >= 0 && host_to_target_shm_info(buf, &shm_info))\n            return -TARGET_EFAULT;\n#endif\n        break;",
-)
+stub_freebsd_sysv_dispatch(source_dir)
 replace_once(
     source_dir,
     "linux-user/syscall.c",
