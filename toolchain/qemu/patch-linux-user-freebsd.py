@@ -123,28 +123,6 @@ if len(sys.argv) != 2:
 source_dir = Path(sys.argv[1])
 replace_once(
     source_dir,
-    "meson.build",
-    """rt = not_found
-if host_os != 'windows'
-  have_shm_open = cc.has_function('shm_open')
-  if not have_shm_open
-    rt = cc.find_library('rt', required: true)
-  endif
-endif""",
-    """rt = not_found
-if host_os != 'windows'
-  have_shm_open = cc.has_function('shm_open')
-  if not have_shm_open
-    rt = cc.find_library('rt', required: true)
-  endif
-  if host_os == 'freebsd' and not cc.has_function('timer_create')
-    # FreeBSD exposes POSIX timer wrappers from librt, separately from libc.
-    rt = cc.find_library('rt', required: true)
-  endif
-endif""",
-)
-replace_once(
-    source_dir,
     "linux-user/uname.c",
     "#ifdef _GNU_SOURCE\n  COPY_UTSNAME_FIELD(buf->domainname, uts_buf.domainname);\n#endif",
     """#ifdef _GNU_SOURCE
@@ -188,7 +166,7 @@ replace_once(
     "#include \"uname.h\"",
     """#include "uname.h"
 #ifdef CONFIG_FREEBSD
-/* FreeBSD does not expose Linux-only helpers used by unrelated guest syscalls. */
+/* Bridge POSIX timers and stub Linux-only host calls unavailable on FreeBSD. */
 static int qemu_freebsd_unsupported_linux_syscall(void)
 {
     errno = ENOSYS;
@@ -198,6 +176,86 @@ static int qemu_freebsd_unsupported_linux_syscall(void)
 #define splice(...) qemu_freebsd_unsupported_linux_syscall()
 #define tee(...) qemu_freebsd_unsupported_linux_syscall()
 #define vmsplice(...) qemu_freebsd_unsupported_linux_syscall()
+#include <sys/syscall.h>
+struct qemu_freebsd_timer {
+    int kernel_id;
+};
+static int qemu_freebsd_timer_create(clockid_t clock_id,
+                                     struct sigevent *event,
+                                     timer_t *timer_id)
+{
+    struct qemu_freebsd_timer *timer;
+    int ret;
+    if (!timer_id) {
+        errno = EFAULT;
+        return -1;
+    }
+    if (event && event->sigev_notify != SIGEV_NONE &&
+        event->sigev_notify != SIGEV_SIGNAL) {
+        errno = ENOSYS;
+        return -1;
+    }
+    timer = malloc(sizeof(*timer));
+    if (!timer) {
+        errno = EAGAIN;
+        return -1;
+    }
+    ret = syscall(SYS_ktimer_create, clock_id, event, &timer->kernel_id);
+    if (ret < 0) {
+        free(timer);
+        return ret;
+    }
+    *timer_id = (timer_t)timer;
+    return ret;
+}
+static int qemu_freebsd_timer_delete(timer_t timer_id)
+{
+    struct qemu_freebsd_timer *timer = (struct qemu_freebsd_timer *)timer_id;
+    int ret;
+    if (!timer) {
+        errno = EINVAL;
+        return -1;
+    }
+    ret = syscall(SYS_ktimer_delete, timer->kernel_id);
+    free(timer);
+    return ret;
+}
+static int qemu_freebsd_timer_settime(timer_t timer_id, int flags,
+                                      const struct itimerspec *new_value,
+                                      struct itimerspec *old_value)
+{
+    struct qemu_freebsd_timer *timer = (struct qemu_freebsd_timer *)timer_id;
+    if (!timer) {
+        errno = EINVAL;
+        return -1;
+    }
+    return syscall(SYS_ktimer_settime, timer->kernel_id, flags,
+                   new_value, old_value);
+}
+static int qemu_freebsd_timer_gettime(timer_t timer_id,
+                                     struct itimerspec *value)
+{
+    struct qemu_freebsd_timer *timer = (struct qemu_freebsd_timer *)timer_id;
+    if (!timer) {
+        errno = EINVAL;
+        return -1;
+    }
+    return syscall(SYS_ktimer_gettime, timer->kernel_id, value);
+}
+static int qemu_freebsd_timer_getoverrun(timer_t timer_id)
+{
+    struct qemu_freebsd_timer *timer = (struct qemu_freebsd_timer *)timer_id;
+    if (!timer) {
+        errno = EINVAL;
+        return -1;
+    }
+    return syscall(SYS_ktimer_getoverrun, timer->kernel_id);
+}
+#define timer_create qemu_freebsd_timer_create
+#define timer_delete qemu_freebsd_timer_delete
+#define timer_settime qemu_freebsd_timer_settime
+#define timer_gettime qemu_freebsd_timer_gettime
+#define timer_getoverrun qemu_freebsd_timer_getoverrun
 static int qemu_freebsd_umount2(const char *path, int flags)
 {
     (void)path;

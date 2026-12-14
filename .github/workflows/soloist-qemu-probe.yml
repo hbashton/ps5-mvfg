@@ -53,25 +53,26 @@ jobs:
           grep -F 'Class:                             ELF64' "$RUNNER_TEMP/ps5-elf-header.txt"
           grep -F 'Machine:                           Advanced Micro Devices X86-64' "$RUNNER_TEMP/ps5-elf-header.txt"
 
-      - name: Check PS5 POSIX timer link support
+      - name: Check PS5 kernel timer syscall link support
         run: |
           set -eu
           sdk="$RUNNER_TEMP/ps5-sdk/ps5-payload-sdk"
           cat > "$RUNNER_TEMP/ps5-timer-probe.c" <<'EOF'
           #include <signal.h>
+          #include <sys/syscall.h>
           #include <time.h>
+          #include <unistd.h>
           int main(void) {
               struct sigevent event = { .sigev_notify = SIGEV_NONE };
-              timer_t timer;
-              if (timer_create(CLOCK_MONOTONIC, &event, &timer) != 0) return 1;
-              return timer_delete(timer);
+              int timer_id;
+              return (int)syscall(SYS_ktimer_create, CLOCK_MONOTONIC, &event, &timer_id);
           }
           EOF
           if "$sdk/bin/prospero-clang" -pthread -Wall -Wextra -Werror \
             "$RUNNER_TEMP/ps5-timer-probe.c" -o "$RUNNER_TEMP/ps5-timer-probe.elf"; then
-            echo 'POSIX_TIMERS=linked' | tee "$RUNNER_TEMP/ps5-timer-probe.txt"
+            echo 'KTIMER_SYSCALL=linked' | tee "$RUNNER_TEMP/ps5-timer-probe.txt"
           else
-            echo 'POSIX_TIMERS=unavailable' | tee "$RUNNER_TEMP/ps5-timer-probe.txt"
+            echo 'KTIMER_SYSCALL=unavailable' | tee "$RUNNER_TEMP/ps5-timer-probe.txt"
           fi
 
       - name: Upload PS5 SDK compiler probe
