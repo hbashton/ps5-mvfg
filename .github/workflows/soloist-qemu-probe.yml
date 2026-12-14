@@ -1,0 +1,61 @@
+name: Build Soloist QEMU compatibility probe
+
+on:
+  push:
+    branches:
+      - codex/gta6fm-mvfg-v09-integration
+    paths:
+      - .github/workflows/soloist-qemu-probe.yml
+      - toolchain/qemu/patch-linux-user-freebsd.py
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  qemu-linux-user-freebsd:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - name: Check out GTA6-FM sources
+        uses: actions/checkout@v4
+
+      - name: Build QEMU x86_64 Linux-user for FreeBSD
+        uses: vmactions/freebsd-vm@v1.6.1
+        with:
+          release: 14.3
+          mem: 8192
+          cpu: 4
+          prepare: |
+            pkg install -y git gmake meson ninja pkgconf glib python3
+          run: |
+            set -eu
+            repo="$PWD"
+            qemu_src="$(mktemp -d /tmp/qemu-linux-user.XXXXXX)"
+            git clone --filter=blob:none https://github.com/qemu/qemu.git "$qemu_src"
+            git -C "$qemu_src" checkout 20c0565dea3cafee2ac9f1e9e28b4ee2b1df7746
+            python3 "$repo/toolchain/qemu/patch-linux-user-freebsd.py" "$qemu_src"
+            mkdir "$qemu_src/build"
+            cd "$qemu_src/build"
+            ../configure \
+              --enable-linux-user \
+              --target-list=x86_64-linux-user \
+              --disable-system \
+              --disable-tools \
+              --disable-docs \
+              --disable-gtk \
+              --disable-sdl \
+              --disable-vnc \
+              --disable-curses \
+              --disable-werror \
+              --disable-zlib
+            gmake -j2 qemu-x86_64
+            mkdir -p "$repo/compat-out"
+            cp qemu-x86_64 "$repo/compat-out/qemu-x86_64-freebsd"
+
+      - name: Upload FreeBSD portability build
+        uses: actions/upload-artifact@v4
+        with:
+          name: soloist-qemu-freebsd-probe-${{ github.sha }}
+          if-no-files-found: error
+          path: compat-out/qemu-x86_64-freebsd
