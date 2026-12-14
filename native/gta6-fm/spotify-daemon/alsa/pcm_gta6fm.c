@@ -427,9 +427,15 @@ static snd_pcm_sframes_t pcm_transfer(snd_pcm_ioplug_t *io,
 
 static int pcm_hw_params(snd_pcm_ioplug_t *io, snd_pcm_hw_params_t *params)
 {
-	(void)params;
-	if (io->format != SND_PCM_FORMAT_S16_LE || io->channels != 2 ||
-	    io->rate != 44100)
+	(void)io;
+	snd_pcm_format_t format;
+	unsigned int channels = 0;
+	unsigned int rate = 0;
+	int direction = 0;
+	if (snd_pcm_hw_params_get_format(params, &format) < 0 ||
+	    snd_pcm_hw_params_get_channels(params, &channels) < 0 ||
+	    snd_pcm_hw_params_get_rate(params, &rate, &direction) < 0 ||
+	    format != SND_PCM_FORMAT_S16_LE || channels != 2 || rate != 44100)
 		return -EINVAL;
 	return 0;
 }
