@@ -2413,10 +2413,10 @@ static int spotify_command(int command) {
  * and remains the only writer to radio_svc's 48 kHz sink. */
 static int play_spotify(const char *uri) {
     if (uri && uri[0]) {
-        spotify_provider_snapshot current = {};
-        spotify_provider_get_snapshot(&current);
-        if (current.remote_context) g_spotify_loaded_uri[0] = 0;
-        if (strcmp(g_spotify_loaded_uri, uri) != 0) {
+        /* A phone-selected context is remote playback, not a request to reload
+           GTA6-FM's current playlist on every audio-loop iteration. The queued
+           URI is cleared explicitly when the source or picker selection changes. */
+        if (spotify_context_request_needed(uri, g_spotify_loaded_uri)) {
             if (spotify_provider_select_context(uri, g_shuffle) != 0) {
                 L("spotify: provider command queue is full; retrying selection");
                 return C_RELOAD;

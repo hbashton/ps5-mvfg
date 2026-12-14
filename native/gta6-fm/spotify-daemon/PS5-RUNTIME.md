@@ -34,8 +34,11 @@ artifact. Copy `qemu-x86_64-ps5.elf` into the directory below. Extract
 `soloist-rootfs.tar.xz` into `rootfs/`; that archive already includes Ubuntu
 Noble amd64 runtime packages, PipeWire, the GTA6-FM ALSA bridge plugin, the
 PipeWire and ALSA configuration, and CA certificates. The build intentionally
-does not include Spotify's Soloist executable or an API key. Add the official
-Soloist Linux x86-64 executable as `rootfs/opt/spotify/soloist`.
+does not include Spotify's Soloist executable or an API key. Download the
+official Linux x86-64 executable from [Spotify Soloist Downloads and
+Updates](https://developer.spotify.com/personal/documentation/soloist/reference/downloads-and-updates)
+and place it as `rootfs/opt/spotify/soloist`. Spotify asks users to download
+its binaries from that page and not redistribute them.
 
 ```text
 /data/gta6-fm/spotify/
@@ -70,18 +73,27 @@ by the pinned
 which wraps Soloist with both PipeWire and PulseAudio client libraries. Keep
 the rootfs on console storage under the GTA6-FM data directory.
 
-Create `auth/soloist-api-key` with the Spotify developer device API key and
-restrict it to the console owner (`0600`). The provider rejects a symlink,
-non-regular file, or a file with group/world permissions. The key is read only
-when Soloist starts and is not compiled into the PS5 ELF or written to logs.
-Keep the `auth` directory private (`0700`); Soloist session and pairing state
-are stored separately under `auth/session`. Spotify says Soloist builds expire
-after 90 days, so replace the official executable with a current build when it
-expires; keep the user API key and stored pairing session private.
+Create a Spotify Soloist API key through the [Soloist dashboard](https://developer.spotify.com/dashboard/soloist),
+following [Spotify's setup instructions](https://developer.spotify.com/personal/documentation/soloist/tutorials/getting-started),
+then place it in `auth/soloist-api-key`. Spotify requires Premium to create
+the key. The Soloist auth event does not expose the connected account's
+subscription tier, so GTA6-FM cannot independently verify Premium on the
+phone account.
+
+At startup, GTA6-FM opens the key with `O_NOFOLLOW`, checks that it is a
+regular file, and sets its mode to `0600`. The QEMU launcher reads it and
+passes it to Soloist through the required `--api-key` argument. The key is not
+compiled into the PS5 ELF or written to logs. Keep the `auth` directory
+private (`0700`); Soloist session and pairing state are stored separately
+under `auth/session`. Spotify's [Soloist overview](https://developer.spotify.com/personal/documentation/soloist/concepts/overview)
+says each build expires 90 days after its build date. Replace the official
+executable with a current build when it expires; keep the key and stored
+pairing session private.
 
 ## Provider behavior and limits
 
-Soloist's WebSocket control API is bound to `127.0.0.1:49327`; PCM arrives on
+Soloist's [documented WebSocket API](https://developer.spotify.com/personal/documentation/soloist/reference/websocket-api)
+is bound to `127.0.0.1:49327`; PCM arrives on
 `127.0.0.1:49328`. The provider pauses the Connect receiver when GTA6-FM's
 existing game-state gate disallows playback, flushes queued PCM on source or
 pause transitions, and sends track and artist metadata to the radio title

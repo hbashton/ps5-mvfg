@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "../src/player/spotify_core.hpp"
+#include "../src/player/spotify_provider.h"
 #include "../src/player/spotify/soloist_pcm_wire.hpp"
 
 #include <array>
@@ -172,6 +173,15 @@ static void soloist_context_repeat_disables_track_repeat_first() {
     assert(commands[1].enabled);
 }
 
+static void queued_spotify_context_is_not_reissued_each_audio_loop() {
+    constexpr char selected[] = "spotify:album:0123456789abcdef";
+    assert(spotify_context_request_needed(selected, ""));
+    assert(!spotify_context_request_needed(selected, selected));
+    assert(spotify_context_request_needed("spotify:playlist:fedcba9876543210", selected));
+    assert(!spotify_context_request_needed(nullptr, selected));
+    assert(!spotify_context_request_needed("", selected));
+}
+
 static void expiry_and_disconnect_states_are_explicit() {
     assert(!token_expired(100, 101));
     assert(token_expired(101, 101));
@@ -304,6 +314,7 @@ int main() {
     connect_queue_rejects_invalid_remote_indexes();
     shuffle_is_a_permutation_and_reshuffles();
     soloist_context_repeat_disables_track_repeat_first();
+    queued_spotify_context_is_not_reissued_each_audio_loop();
     expiry_and_disconnect_states_are_explicit();
     pcm_readiness_requires_format_samples_and_open_game_gate();
     stale_playback_snapshot_does_not_acknowledge_track_request();

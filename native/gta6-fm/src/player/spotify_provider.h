@@ -3,6 +3,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -52,6 +53,14 @@ typedef struct spotify_provider_snapshot {
 } spotify_provider_snapshot;
 
 typedef void (*spotify_provider_log_fn)(const char *message);
+
+/* Shared by the C radio loop and host regression tests. A remote Connect
+ * context does not invalidate a locally queued source-selection request. */
+static inline int spotify_context_request_needed(const char *requested_uri,
+                                                 const char *queued_uri) {
+    return requested_uri && requested_uri[0] &&
+        (!queued_uri || strcmp(requested_uri, queued_uri) != 0);
+}
 
 int spotify_provider_start(const char *data_dir, spotify_provider_log_fn logger);
 void spotify_provider_shutdown(void);
