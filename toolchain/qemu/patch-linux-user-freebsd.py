@@ -338,7 +338,7 @@ def patch_freebsd_raw_syscalls(root: Path) -> None:
         f"{marker}",
         "/* Never feed Linux __NR values to the FreeBSD syscall() interface. */",
         "#define QEMU_FREEBSD_RAW_SYSCALL_NR(name) QEMU_FREEBSD_RAW_SYSCALL_NR_##name",
-        "#define QEMU_FREEBSD_RAW_SYSCALL_NR_UNSUPPORTED SYS_MAXSYSCALL",
+        "#define QEMU_FREEBSD_RAW_SYSCALL_NR_UNSUPPORTED (-1L)",
     ]
     for name in raw_names:
         if name == "exit_group":
@@ -349,14 +349,6 @@ def patch_freebsd_raw_syscalls(root: Path) -> None:
                 "#define QEMU_FREEBSD_RAW_SYSCALL_NR_exit_group QEMU_FREEBSD_RAW_SYSCALL_NR_UNSUPPORTED",
                 "#endif",
             ])
-        elif name == "getrandom":
-            mapping_lines.extend([
-                "#ifdef SYS_getrandom",
-                "#define QEMU_FREEBSD_RAW_SYSCALL_NR_getrandom SYS_getrandom",
-                "#else",
-                "#define QEMU_FREEBSD_RAW_SYSCALL_NR_getrandom QEMU_FREEBSD_RAW_SYSCALL_NR_UNSUPPORTED",
-                "#endif",
-            ])
         else:
             mapping_lines.append(
                 f"#define QEMU_FREEBSD_RAW_SYSCALL_NR_{name} "
@@ -365,6 +357,7 @@ def patch_freebsd_raw_syscalls(root: Path) -> None:
     mapping_lines.extend([
         "#else",
         "#define QEMU_FREEBSD_RAW_SYSCALL_NR(name) __NR_##name",
+        "#define QEMU_FREEBSD_RAW_SYSCALL_NR_UNSUPPORTED (-1L)",
         "#endif",
         "",
     ])
@@ -380,9 +373,15 @@ def patch_freebsd_raw_syscalls(root: Path) -> None:
         raise SystemExit(
             f"expected seven QEMU raw syscall number expansions, found {source.count(linux_nr)}"
         )
-    source = source.replace(
-        linux_nr, "return syscall(QEMU_FREEBSD_RAW_SYSCALL_NR(name)"
+    raw_call = (
+        "long qemu_freebsd_syscall_nr = QEMU_FREEBSD_RAW_SYSCALL_NR(name); \\\n"
+        "\tif (qemu_freebsd_syscall_nr == QEMU_FREEBSD_RAW_SYSCALL_NR_UNSUPPORTED) { \\\n"
+        "\t\terrno = ENOSYS; \\\n"
+        "\t\treturn -1; \\\n"
+        "\t} \\\n"
+        "\treturn syscall(qemu_freebsd_syscall_nr"
     )
+    source = source.replace(linux_nr, raw_call)
 
     calls = []
     for match in re.finditer(
@@ -568,6 +567,44 @@ _syscall3(int, sys_getdents64, unsigned int, fd, struct linux_dirent64 *, dirp, 
         raise SystemExit("expected one QEMU getdents wrapper block")
     source = source.replace(getdents, getdents_freebsd, 1)
 
+    getrandom = """#if defined(TARGET_NR_getrandom) && defined(__NR_getrandom)
+_syscall3(int, getrandom, void *, buf, size_t, buflen, unsigned int, flags)
+#endif"""
+    getrandom_freebsd = r'''#if defined(TARGET_NR_getrandom) && defined(__NR_getrandom)
+#ifdef CONFIG_FREEBSD
+static int getrandom(void *buf, size_t buflen, unsigned int flags)
+{
+    const unsigned int flag_random = 0x2;
+    const unsigned int flag_insecure = 0x4;
+
+    if ((flags & ~0x7U) != 0 ||
+        ((flags & flag_random) != 0 && (flags & flag_insecure) != 0)) {
+        errno = EINVAL;
+        return -1;
+    }
+    if (buflen == 0) {
+        return 0;
+    }
+    if (flags & flag_random) {
+        if (buflen > 512) {
+            buflen = 512;
+        }
+    } else if (buflen > 32 * 1024 * 1024) {
+        buflen = 32 * 1024 * 1024;
+    }
+
+    /* The PS5 SDK has arc4random_buf but no getrandom syscall. */
+    arc4random_buf(buf, buflen);
+    return (int)buflen;
+}
+#else
+_syscall3(int, getrandom, void *, buf, size_t, buflen, unsigned int, flags)
+#endif
+#endif'''
+    if source.count(getrandom) != 1:
+        raise SystemExit("expected one QEMU getrandom wrapper")
+    source = source.replace(getrandom, getrandom_freebsd, 1)
+
     getcwd = "_syscall2(int, sys_getcwd1, char *, buf, size_t, size)"
     getcwd_adapter = """#ifdef CONFIG_FREEBSD
 static int sys_getcwd1(char *buf, size_t size)
@@ -632,7 +669,7 @@ def patch_freebsd_safe_syscalls(root: Path) -> None:
  * wrong here. Use FreeBSD SYS_* values for ABI-compatible calls and return
  * ENOSYS for calls that require a dedicated adapter. */
 #define QEMU_SAFE_SYSCALL_NR(name) QEMU_SAFE_SYSCALL_NR_##name
-#define QEMU_SAFE_SYSCALL_NR_UNSUPPORTED SYS_MAXSYSCALL
+#define QEMU_SAFE_SYSCALL_NR_UNSUPPORTED (-1L)
 #define QEMU_SAFE_SYSCALL_NR_read SYS_read
 #define QEMU_SAFE_SYSCALL_NR_write SYS_write
 #define QEMU_SAFE_SYSCALL_NR_openat SYS_openat
@@ -683,17 +720,26 @@ def patch_freebsd_safe_syscalls(root: Path) -> None:
 #define QEMU_SAFE_SYSCALL_NR_fcntl SYS_fcntl
 #else
 #define QEMU_SAFE_SYSCALL_NR(name) __NR_##name
+#define QEMU_SAFE_SYSCALL_NR_UNSUPPORTED (-1L)
 #endif
 
 '''
     source = source.replace(anchor, mapping + anchor, 1)
 
-    linux_nr = "safe_syscall(__NR_##name"
+    linux_nr = "return safe_syscall(__NR_##name"
     if source.count(linux_nr) != 7:
         raise SystemExit(
             f"expected seven QEMU safe syscall number expansions, found {source.count(linux_nr)}"
         )
-    source = source.replace(linux_nr, "safe_syscall(QEMU_SAFE_SYSCALL_NR(name)")
+    safe_call = (
+        "long qemu_freebsd_syscall_nr = QEMU_SAFE_SYSCALL_NR(name); \\\n"
+        "    if (qemu_freebsd_syscall_nr == QEMU_SAFE_SYSCALL_NR_UNSUPPORTED) { \\\n"
+        "        errno = ENOSYS; \\\n"
+        "        return -1; \\\n"
+        "    } \\\n"
+        "    return safe_syscall(qemu_freebsd_syscall_nr"
+    )
+    source = source.replace(linux_nr, safe_call)
 
     pselect = r'''safe_syscall6(int, pselect6, int, nfds, fd_set *, readfds, fd_set *, writefds, \
               fd_set *, exceptfds, struct timespec *, timeout, void *, sig)'''

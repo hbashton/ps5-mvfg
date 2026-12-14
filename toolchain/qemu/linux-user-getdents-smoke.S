@@ -3,6 +3,15 @@
 .global _start
 .type _start,@function
 _start:
+    /* Linux getrandom must use the PS5 SDK's native secure RNG adapter. */
+    mov $318, %eax             /* getrandom */
+    lea random_buffer(%rip), %rdi
+    mov $16, %esi
+    xor %edx, %edx             /* flags = 0 */
+    syscall
+    cmp $16, %rax
+    jne fail
+
     /* Open the current directory for getdents64. */
     mov $257, %eax             /* openat */
     mov $-100, %edi            /* AT_FDCWD */
@@ -104,3 +113,5 @@ success_len = . - success_text
 .balign 16
 dir_buffer:
     .skip 32768
+random_buffer:
+    .skip 16
