@@ -106,6 +106,26 @@ replace_once(
 )
 replace_once(
     source_dir,
+    "linux-user/fd-trans.c",
+    "#include <linux/audit.h>",
+    """#ifdef CONFIG_LINUX
+#include <linux/audit.h>
+#else
+#define AUDIT_USER 1005
+#define AUDIT_FIRST_USER_MSG 1100
+#define AUDIT_LAST_USER_MSG 1199
+#define AUDIT_FIRST_USER_MSG2 2100
+#define AUDIT_LAST_USER_MSG2 2999
+#endif""",
+)
+replace_once(
+    source_dir,
+    "linux-user/meson.build",
+    "linux_user_ss.add(epoll_shim_dep)\nendif\n",
+    "linux_user_ss.add(epoll_shim_dep)\n  linux_user_ss.add(inotify)\nendif\n",
+)
+replace_once(
+    source_dir,
     "meson.build",
     "util_ss = ss.source_set()\n",
     "util_ss = ss.source_set()\nif host_os == 'freebsd'\n  util_ss.add(epoll_shim_dep)\nendif\n",
