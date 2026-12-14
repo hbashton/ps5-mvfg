@@ -20,6 +20,21 @@ if len(sys.argv) != 2:
 source_dir = Path(sys.argv[1])
 replace_once(
     source_dir,
+    "linux-user/strace.c",
+    "#include <linux/if_packet.h>",
+    """#ifdef CONFIG_FREEBSD
+/* Linux packet-type values are part of the guest sockaddr_ll ABI. */
+#define PACKET_HOST 0
+#define PACKET_BROADCAST 1
+#define PACKET_MULTICAST 2
+#define PACKET_OTHERHOST 3
+#define PACKET_OUTGOING 4
+#else
+#include <linux/if_packet.h>
+#endif""",
+)
+replace_once(
+    source_dir,
     "linux-user/main.c",
     "#include <linux/binfmts.h>",
     "#ifdef CONFIG_LINUX\n#include <linux/binfmts.h>\n#endif",
