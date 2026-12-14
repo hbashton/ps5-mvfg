@@ -18053,15 +18053,19 @@ mg_close_connection(struct mg_connection *conn)
 		STOP_FLAG_ASSIGN(&conn->phys_ctx->stop_flag, 1);
 		conn->must_close = 1;
 
-		/* We need to get the client thread out of the select/recv call
-		 * here. */
-		/* Since we use a sleep quantum of some seconds to check for recv
-		 * timeouts, we will just wait a few seconds in mg_join_thread. */
-
-		/* join worker thread */
-		for (i = 0; i < conn->phys_ctx->cfg_worker_threads; i++) {
-			// mg_join_thread(conn->phys_ctx->worker_threadids[i]);
+		/* Wake recv/poll before joining so the client thread can finish its
+		 * close callback and stop touching conn before we free it below. */
+		if (conn->client.sock != INVALID_SOCKET) {
+#if defined(_WIN32)
+			(void)shutdown(conn->client.sock, SD_BOTH);
+#else
+			(void)shutdown(conn->client.sock, SHUT_RDWR);
+#endif
 		}
+		for (i = 0; i < conn->phys_ctx->cfg_worker_threads; i++) {
+			(void)mg_join_thread(conn->phys_ctx->worker_threadids[i]);
+		}
+		conn->phys_ctx->cfg_worker_threads = 0;
 	}
 #endif /* defined(USE_WEBSOCKET) */
 

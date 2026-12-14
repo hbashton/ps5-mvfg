@@ -54,6 +54,7 @@ jobs:
           make -C native/gta6-fm/tests CXX=clang++ \
             CXXFLAGS="-std=c++17 -O2 -Wall -Wextra -Werror"
           native/gta6-fm/tests/spotify_core_test
+          native/gta6-fm/tests/civetweb_ws_shutdown_test
 
       - name: Build and test Soloist ALSA loopback adapter
         run: |

@@ -70,6 +70,6 @@ sudo chroot "$rootfs" /usr/bin/ldd \
 sudo chroot "$rootfs" dpkg-query -W \
     -f='${binary:Package}\t${Version}\n' | sort > "$packages_file"
 
-tar --numeric-owner -cJf "$archive" -C "$rootfs" .
+sudo tar --numeric-owner -cJf "$archive" -C "$rootfs" .
 sha256sum "$archive" > "${archive}.sha256.txt"
 printf 'Soloist PS5 Linux rootfs archive: %s\n' "$archive"
