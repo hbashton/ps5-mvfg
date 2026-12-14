@@ -251,6 +251,58 @@ typedef off_t loff_t;
 replace_once(
     source_dir,
     "linux-user/syscall.c",
+    "#include <netinet/in.h>",
+    """#include <netinet/in.h>
+#ifdef CONFIG_FREEBSD
+/* Linux socket levels and options used by QEMU's guest ABI conversion. */
+#ifndef SOL_IP
+#define SOL_IP 0
+#endif
+#ifndef SOL_TCP
+#define SOL_TCP 6
+#endif
+#ifndef SOL_IPV6
+#define SOL_IPV6 41
+#endif
+#ifndef SOL_UDP
+#define SOL_UDP 17
+#endif
+#ifndef SOL_ICMPV6
+#define SOL_ICMPV6 58
+#endif
+#ifndef SOL_ALG
+#define SOL_ALG 279
+#endif
+#ifndef IP_ROUTER_ALERT
+#define IP_ROUTER_ALERT 5
+#endif
+#ifndef IP_PKTINFO
+#define IP_PKTINFO 8
+#endif
+#ifndef IP_MTU_DISCOVER
+#define IP_MTU_DISCOVER 10
+#endif
+#ifndef IP_RECVERR
+#define IP_RECVERR 11
+#endif
+#ifndef IPV6_ADD_MEMBERSHIP
+#define IPV6_ADD_MEMBERSHIP 20
+#endif
+#ifndef IPV6_DROP_MEMBERSHIP
+#define IPV6_DROP_MEMBERSHIP 21
+#endif
+#ifndef _STRUCT_IN_PKTINFO
+struct in_pktinfo {
+    int ipi_ifindex;
+    struct in_addr ipi_spec_dst;
+    struct in_addr ipi_addr;
+};
+#endif
+#endif""",
+)
+replace_once(
+    source_dir,
+    "linux-user/syscall.c",
     "#define winsize host_winsize",
     """#ifdef CONFIG_FREEBSD
 /* Establish FreeBSD's winsize header guard before the Linux UAPI renames it. */
