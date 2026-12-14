@@ -20,6 +20,160 @@ if len(sys.argv) != 2:
 source_dir = Path(sys.argv[1])
 replace_once(
     source_dir,
+    "linux-user/syscall.c",
+    "#include <sys/fsuid.h>",
+    """#ifdef CONFIG_FREEBSD
+/* FreeBSD has no per-filesystem UID/GID; keep the process identity unchanged. */
+static uid_t setfsuid(uid_t uid) { (void)uid; return geteuid(); }
+static gid_t setfsgid(gid_t gid) { (void)gid; return getegid(); }
+#else
+#include <sys/fsuid.h>
+#endif""",
+)
+replace_once(
+    source_dir,
+    "linux-user/syscall.c",
+    "#include <sys/personality.h>",
+    """#ifdef CONFIG_FREEBSD
+/* QEMU cannot change the host process execution domain on FreeBSD. */
+static int personality(unsigned long persona) { (void)persona; return 0; }
+#else
+#include <sys/personality.h>
+#endif""",
+)
+replace_once(
+    source_dir,
+    "linux-user/syscall.c",
+    "#include <sys/prctl.h>",
+    """#ifdef CONFIG_FREEBSD
+/* Linux prctl request numbers used by the guest syscall translator. */
+#define PR_SET_PDEATHSIG 1
+#define PR_GET_PDEATHSIG 2
+#define PR_GET_DUMPABLE 3
+#define PR_SET_DUMPABLE 4
+#define PR_GET_UNALIGN 5
+#define PR_SET_UNALIGN 6
+#define PR_GET_KEEPCAPS 7
+#define PR_SET_KEEPCAPS 8
+#define PR_GET_FPEMU 9
+#define PR_SET_FPEMU 10
+#define PR_GET_FPEXC 11
+#define PR_SET_FPEXC 12
+#define PR_GET_TIMING 13
+#define PR_SET_TIMING 14
+#define PR_SET_NAME 15
+#define PR_GET_NAME 16
+#define PR_GET_ENDIAN 19
+#define PR_SET_ENDIAN 20
+#define PR_GET_SECCOMP 21
+#define PR_SET_SECCOMP 22
+#define PR_CAPBSET_READ 23
+#define PR_CAPBSET_DROP 24
+#define PR_GET_TSC 25
+#define PR_SET_TSC 26
+#define PR_GET_SECUREBITS 27
+#define PR_SET_SECUREBITS 28
+#define PR_SET_TIMERSLACK 29
+#define PR_GET_TIMERSLACK 30
+#define PR_MCE_KILL 33
+#define PR_MCE_KILL_GET 34
+#define PR_SET_MM 35
+#define PR_SET_CHILD_SUBREAPER 36
+#define PR_GET_CHILD_SUBREAPER 37
+#define PR_SET_NO_NEW_PRIVS 38
+#define PR_GET_NO_NEW_PRIVS 39
+#define PR_GET_TID_ADDRESS 40
+#define PR_SET_THP_DISABLE 41
+#define PR_GET_THP_DISABLE 42
+#define PR_SET_FP_MODE 45
+#define PR_GET_FP_MODE 46
+#define PR_CAP_AMBIENT 47
+#define PR_SVE_SET_VL 50
+#define PR_SVE_GET_VL 51
+#define PR_SVE_VL_LEN_MASK 0xffff
+#define PR_SVE_VL_INHERIT (1 << 17)
+#define PR_GET_SPECULATION_CTRL 52
+#define PR_SET_SPECULATION_CTRL 53
+#define PR_PAC_RESET_KEYS 54
+#define PR_SET_TAGGED_ADDR_CTRL 55
+#define PR_GET_TAGGED_ADDR_CTRL 56
+#define PR_SET_IO_FLUSHER 57
+#define PR_GET_IO_FLUSHER 58
+#define PR_SET_SYSCALL_USER_DISPATCH 59
+#define PR_SYS_DISPATCH_OFF 0
+#define PR_SYS_DISPATCH_ON 1
+#define PR_SME_SET_VL 63
+#define PR_SME_GET_VL 64
+#define PR_SME_VL_LEN_MASK 0xffff
+#define PR_SME_VL_INHERIT (1 << 17)
+#define PR_GET_SHADOW_STACK_STATUS 74
+#define PR_SET_SHADOW_STACK_STATUS 75
+#define PR_LOCK_SHADOW_STACK_STATUS 76
+#define PR_FP_MODE_FR (1 << 0)
+#define PR_FP_MODE_FRE (1 << 1)
+#define PR_PAC_APIAKEY (1UL << 0)
+#define PR_PAC_APIBKEY (1UL << 1)
+#define PR_PAC_APDAKEY (1UL << 2)
+#define PR_PAC_APDBKEY (1UL << 3)
+#define PR_PAC_APGAKEY (1UL << 4)
+#define PR_TAGGED_ADDR_ENABLE (1UL << 0)
+static __thread int qemu_freebsd_no_new_privs;
+static int qemu_freebsd_prctl(int option, unsigned long arg2,
+                              unsigned long arg3, unsigned long arg4,
+                              unsigned long arg5)
+{
+    (void)arg3;
+    (void)arg4;
+    (void)arg5;
+    switch (option) {
+    case PR_GET_NAME:
+        if (arg2) memset((void *)arg2, 0, 16);
+        return 0;
+    case PR_SET_NAME:
+    case PR_SET_PDEATHSIG:
+    case PR_SET_DUMPABLE:
+        return 0;
+    case PR_GET_PDEATHSIG:
+    case PR_GET_CHILD_SUBREAPER:
+        if (arg2) *(int *)arg2 = 0;
+        return 0;
+    case PR_SET_CHILD_SUBREAPER:
+        return arg2 <= 1 ? 0 : (errno = EINVAL, -1);
+    case PR_GET_DUMPABLE:
+        return 1;
+    case PR_GET_NO_NEW_PRIVS:
+        return qemu_freebsd_no_new_privs;
+    case PR_SET_NO_NEW_PRIVS:
+        if (arg2 != 1) { errno = EINVAL; return -1; }
+        qemu_freebsd_no_new_privs = 1;
+        return 0;
+    default:
+        errno = ENOSYS;
+        return -1;
+    }
+}
+#define prctl qemu_freebsd_prctl
+#else
+#include <sys/prctl.h>
+#endif""",
+)
+replace_once(
+    source_dir,
+    "linux-user/syscall.c",
+    "#include <sys/swap.h>",
+    """#ifdef CONFIG_FREEBSD
+static int qemu_freebsd_swapon(const char *path, int flags)
+{ (void)path; (void)flags; errno = ENOSYS; return -1; }
+static int qemu_freebsd_swapoff(const char *path)
+{ (void)path; errno = ENOSYS; return -1; }
+#define swapon qemu_freebsd_swapon
+#define swapoff qemu_freebsd_swapoff
+#else
+#include <sys/swap.h>
+#endif""",
+)
+replace_once(
+    source_dir,
     "linux-user/strace.c",
     "#include <netinet/udp.h>",
     """#include <netinet/udp.h>
