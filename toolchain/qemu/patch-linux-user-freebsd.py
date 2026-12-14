@@ -309,6 +309,311 @@ static int qemu_freebsd_readahead(int fd, off_t offset, size_t count)
 #define QEMU_HOST_STATFS_FRSIZE(s) ((s).f_frsize)
 #endif""",
 )
+def patch_freebsd_raw_syscalls(root: Path) -> None:
+    """Keep QEMU's libc syscall wrappers on the FreeBSD host ABI."""
+    path = root / "linux-user/syscall.c"
+    source = path.read_text(encoding="utf-8")
+    marker = "/* QEMU_FREEBSD_RAW_SYSCALL_HOST_NUMBERS */"
+    if marker in source:
+        raise SystemExit("FreeBSD raw syscall mapping already applied")
+
+    raw_names = [
+        "sys_gettid", "sys_getdents", "sys_getdents64", "_llseek",
+        "sys_rt_sigqueueinfo", "sys_rt_tgsigqueueinfo", "sys_syslog",
+        "exit_group", "sys_close_range", "sys_futex", "sys_futex_time64",
+        "pidfd_open", "pidfd_send_signal", "pidfd_getfd",
+        "sys_sched_getaffinity", "sys_sched_setaffinity", "sys_sched_getattr",
+        "sys_sched_setattr", "sys_sched_getscheduler", "sys_sched_setscheduler",
+        "sys_sched_getparam", "sys_sched_setparam", "sys_getcpu", "reboot",
+        "capget", "capset", "ioprio_get", "ioprio_set", "getrandom", "kcmp",
+        "sys_statx", "membarrier", "sys_getcwd1", "sys_utimensat",
+        "sys_renameat2", "sys_prlimit64", "sys_setuid", "sys_setgid",
+        "sys_setresuid", "sys_setresgid", "sys_setgroups", "sys_setreuid",
+        "sys_setregid", "pivot_root", "sys_open_tree", "sys_move_mount",
+        "sys_mount_setattr", "sys_fsopen", "sys_fsconfig", "sys_fsmount",
+        "sys_fspick", "qemu_guest_reboot", "qemu_guest_kcmp",
+    ]
+    mapping_lines = [
+        "#ifdef CONFIG_FREEBSD",
+        f"{marker}",
+        "/* Never feed Linux __NR values to the FreeBSD syscall() interface. */",
+        "#define QEMU_FREEBSD_RAW_SYSCALL_NR(name) QEMU_FREEBSD_RAW_SYSCALL_NR_##name",
+        "#define QEMU_FREEBSD_RAW_SYSCALL_NR_UNSUPPORTED SYS_MAXSYSCALL",
+    ]
+    for name in raw_names:
+        if name == "exit_group":
+            mapping_lines.extend([
+                "#ifdef SYS_exit",
+                "#define QEMU_FREEBSD_RAW_SYSCALL_NR_exit_group SYS_exit",
+                "#else",
+                "#define QEMU_FREEBSD_RAW_SYSCALL_NR_exit_group QEMU_FREEBSD_RAW_SYSCALL_NR_UNSUPPORTED",
+                "#endif",
+            ])
+        elif name == "getrandom":
+            mapping_lines.extend([
+                "#ifdef SYS_getrandom",
+                "#define QEMU_FREEBSD_RAW_SYSCALL_NR_getrandom SYS_getrandom",
+                "#else",
+                "#define QEMU_FREEBSD_RAW_SYSCALL_NR_getrandom QEMU_FREEBSD_RAW_SYSCALL_NR_UNSUPPORTED",
+                "#endif",
+            ])
+        else:
+            mapping_lines.append(
+                f"#define QEMU_FREEBSD_RAW_SYSCALL_NR_{name} "
+                "QEMU_FREEBSD_RAW_SYSCALL_NR_UNSUPPORTED"
+            )
+    mapping_lines.extend([
+        "#else",
+        "#define QEMU_FREEBSD_RAW_SYSCALL_NR(name) __NR_##name",
+        "#endif",
+        "",
+    ])
+    mapping = "\n".join(mapping_lines)
+
+    anchor = "#define _syscall0(type,name)\t\t\\\n"
+    if source.count(anchor) != 1:
+        raise SystemExit("expected one QEMU raw syscall macro block")
+    source = source.replace(anchor, mapping + anchor, 1)
+
+    linux_nr = "return syscall(__NR_##name"
+    if source.count(linux_nr) != 7:
+        raise SystemExit(
+            f"expected seven QEMU raw syscall number expansions, found {source.count(linux_nr)}"
+        )
+    source = source.replace(
+        linux_nr, "return syscall(QEMU_FREEBSD_RAW_SYSCALL_NR(name)"
+    )
+
+    calls = []
+    for match in re.finditer(
+        r"(?<![A-Za-z0-9])_syscall[0-6]\s*\(\s*[^,]+,\s*([A-Za-z_][A-Za-z0-9_]*)",
+        source,
+    ):
+        line_start = source.rfind("\n", 0, match.start()) + 1
+        if source[line_start:match.start()].lstrip().startswith("#define"):
+            continue
+        calls.append(match.group(1))
+    missing = sorted(set(calls) - set(raw_names))
+    if missing:
+        raise SystemExit(f"unmapped QEMU raw syscall wrappers: {', '.join(missing)}")
+
+    gettid = "#define __NR_sys_gettid __NR_gettid\n_syscall0(int, sys_gettid)"
+    gettid_freebsd = """#ifdef CONFIG_FREEBSD
+static int sys_gettid(void)
+{
+    return qemu_get_thread_id();
+}
+#else
+#define __NR_sys_gettid __NR_gettid
+_syscall0(int, sys_gettid)
+#endif"""
+    if source.count(gettid) != 1:
+        raise SystemExit("expected one QEMU gettid wrapper")
+    source = source.replace(gettid, gettid_freebsd, 1)
+
+    getdents = """#if defined(TARGET_NR_getdents) && defined(EMULATE_GETDENTS_WITH_GETDENTS)
+_syscall3(int, sys_getdents, unsigned int, fd, struct linux_dirent *, dirp, unsigned int, count);
+#endif
+#if (defined(TARGET_NR_getdents) && \\
+      !defined(EMULATE_GETDENTS_WITH_GETDENTS)) || \\
+    (defined(TARGET_NR_getdents64) && defined(__NR_getdents64))
+_syscall3(int, sys_getdents64, unsigned int, fd, struct linux_dirent64 *, dirp, unsigned int, count);
+#endif"""
+    getdents_freebsd = r'''#ifdef CONFIG_FREEBSD
+#include <dirent.h>
+static int qemu_freebsd_getdents(int fd, void *output, unsigned int count,
+                                 bool wide)
+{
+    const size_t capacity = count > 64 * 1024 ? 64 * 1024 : count;
+    const size_t native_capacity = capacity / 2;
+    const size_t name_offset = wide ? 19 : 2 * sizeof(unsigned long) + sizeof(uint16_t);
+    const size_t alignment = wide ? sizeof(uint64_t) : sizeof(unsigned long);
+    char *native_entries;
+    size_t native_offset = 0;
+    size_t output_offset = 0;
+    long base_offset = 0;
+    ssize_t native_bytes;
+
+    if (count == 0) {
+        return 0;
+    }
+    if (!output) {
+        errno = EFAULT;
+        return -1;
+    }
+    /* The PS5 SDK exposes FreeBSD 11 dirents (8-byte header, 4-byte
+     * alignment), which can expand by up to 2x as Linux dirent64 records.
+     * Bound the native read so every returned record fits without rewinding
+     * a directory whose offsets may be opaque (for example, NFS cookies).
+     */
+    if (native_capacity < 12) {
+        errno = EINVAL;
+        return -1;
+    }
+    native_entries = malloc(native_capacity);
+    if (!native_entries) {
+        return -1;
+    }
+    native_bytes = getdirentries(fd, native_entries, (int)native_capacity,
+                                 &base_offset);
+    if (native_bytes < 0) {
+        int saved_errno = errno;
+        free(native_entries);
+        errno = saved_errno;
+        return -1;
+    }
+    if ((size_t)native_bytes > native_capacity) {
+        free(native_entries);
+        errno = EIO;
+        return -1;
+    }
+
+    while (native_offset < (size_t)native_bytes) {
+        const size_t remaining = (size_t)native_bytes - native_offset;
+        const struct dirent *entry;
+        size_t name_room;
+        size_t name_length;
+        size_t record_length;
+        char *record;
+        uint16_t record_length_16;
+        uint64_t inode_64;
+        int64_t offset_64;
+
+        if (remaining < offsetof(struct dirent, d_name)) {
+            free(native_entries);
+            errno = EIO;
+            return -1;
+        }
+        entry = (const struct dirent *)(native_entries + native_offset);
+        name_room = entry->d_reclen > offsetof(struct dirent, d_name)
+            ? entry->d_reclen - offsetof(struct dirent, d_name) : 0;
+        name_length = entry->d_namlen;
+        if (entry->d_reclen < offsetof(struct dirent, d_name) + 1 ||
+            entry->d_reclen % sizeof(uint32_t) != 0 ||
+            entry->d_reclen > remaining ||
+            name_length == 0 ||
+            name_length >= sizeof(entry->d_name) ||
+            name_length >= name_room || entry->d_name[name_length] != '\0') {
+            free(native_entries);
+            errno = EIO;
+            return -1;
+        }
+
+        record_length = name_offset + name_length + (wide ? 1 : 2);
+        record_length = (record_length + alignment - 1) & ~(alignment - 1);
+        if (record_length > UINT16_MAX || record_length > capacity - output_offset) {
+            free(native_entries);
+            errno = EIO;
+            return -1;
+        }
+
+        record = (char *)output + output_offset;
+        memset(record, 0, record_length);
+        record_length_16 = (uint16_t)record_length;
+        inode_64 = (uint64_t)entry->d_fileno;
+        /* The PS5 SDK's FreeBSD 11 dirent has no per-entry offset. Preserve
+         * the valid block cookie from getdirentries; enumeration itself is
+         * ordered and independent of this opaque Linux d_off value.
+         */
+        offset_64 = (int64_t)base_offset;
+        if (wide) {
+            memcpy(record, &inode_64, sizeof(inode_64));
+            memcpy(record + 8, &offset_64, sizeof(offset_64));
+            memcpy(record + 16, &record_length_16, sizeof(record_length_16));
+            record[18] = (char)entry->d_type;
+        } else {
+            const unsigned long inode = (unsigned long)entry->d_fileno;
+            const unsigned long offset = (unsigned long)offset_64;
+            memcpy(record, &inode, sizeof(inode));
+            memcpy(record + sizeof(inode), &offset, sizeof(offset));
+            memcpy(record + 2 * sizeof(inode), &record_length_16,
+                   sizeof(record_length_16));
+            record[record_length - 1] = (char)entry->d_type;
+        }
+        memcpy(record + name_offset, entry->d_name, name_length + 1);
+        output_offset += record_length;
+        native_offset += entry->d_reclen;
+    }
+
+    free(native_entries);
+    return (int)output_offset;
+}
+#endif
+
+#if defined(TARGET_NR_getdents) && defined(EMULATE_GETDENTS_WITH_GETDENTS)
+#ifdef CONFIG_FREEBSD
+static int sys_getdents(unsigned int fd, struct linux_dirent *dirp,
+                        unsigned int count)
+{
+    return qemu_freebsd_getdents((int)fd, dirp, count, false);
+}
+#else
+_syscall3(int, sys_getdents, unsigned int, fd, struct linux_dirent *, dirp, unsigned int, count);
+#endif
+#endif
+#if (defined(TARGET_NR_getdents) && \
+      !defined(EMULATE_GETDENTS_WITH_GETDENTS)) || \
+    (defined(TARGET_NR_getdents64) && defined(__NR_getdents64))
+#ifdef CONFIG_FREEBSD
+static int sys_getdents64(unsigned int fd, struct linux_dirent64 *dirp,
+                          unsigned int count)
+{
+    return qemu_freebsd_getdents((int)fd, dirp, count, true);
+}
+#else
+_syscall3(int, sys_getdents64, unsigned int, fd, struct linux_dirent64 *, dirp, unsigned int, count);
+#endif
+#endif'''
+    if source.count(getdents) != 1:
+        raise SystemExit("expected one QEMU getdents wrapper block")
+    source = source.replace(getdents, getdents_freebsd, 1)
+
+    getcwd = "_syscall2(int, sys_getcwd1, char *, buf, size_t, size)"
+    getcwd_adapter = """#ifdef CONFIG_FREEBSD
+static int sys_getcwd1(char *buf, size_t size)
+{
+    if (!getcwd(buf, size)) {
+        return -1;
+    }
+    return (int)strlen(buf) + 1;
+}
+#else
+_syscall2(int, sys_getcwd1, char *, buf, size_t, size)
+#endif"""
+    if source.count(getcwd) != 1:
+        raise SystemExit("expected one QEMU getcwd wrapper")
+    source = source.replace(getcwd, getcwd_adapter, 1)
+
+    source = source.replace(
+        "#if defined(__NR_utimensat)\n#define __NR_sys_utimensat __NR_utimensat\n_syscall4(int,sys_utimensat,int,dirfd,const char *,pathname,",
+        "#if defined(__NR_utimensat) && !defined(CONFIG_FREEBSD)\n#define __NR_sys_utimensat __NR_utimensat\n_syscall4(int,sys_utimensat,int,dirfd,const char *,pathname,",
+        1,
+    )
+    source = source.replace(
+        "#if defined(__NR_renameat2)\n#define __NR_sys_renameat2 __NR_renameat2\n_syscall5(int, sys_renameat2,",
+        "#if defined(__NR_renameat2) && !defined(CONFIG_FREEBSD)\n#define __NR_sys_renameat2 __NR_renameat2\n_syscall5(int, sys_renameat2,",
+        1,
+    )
+
+    source = source.replace(
+        "#if HOST_LONG_BITS == 64\n#if defined(__NR_futex)\n    /* always a 64-bit time_t, it doesn't define _time64 version  */\n    return sys_futex(uaddr, op, val, timeout, uaddr2, val3);",
+        "#if HOST_LONG_BITS == 64\n#if defined(__NR_futex)\n#ifdef CONFIG_FREEBSD\n    return safe_futex(uaddr, op, val, timeout, uaddr2, val3);\n#else\n    /* always a 64-bit time_t, it doesn't define _time64 version  */\n    return sys_futex(uaddr, op, val, timeout, uaddr2, val3);\n#endif",
+        1,
+    )
+    source = source.replace(
+        "#if defined(__NR_futex_time64)\n    if (sizeof(timeout->tv_sec) == 8) {\n        /* _time64 function on 32bit arch */\n        return sys_futex_time64(uaddr, op, val, timeout, uaddr2, val3);\n    }",
+        "#if defined(__NR_futex_time64)\n#ifndef CONFIG_FREEBSD\n    if (sizeof(timeout->tv_sec) == 8) {\n        /* _time64 function on 32bit arch */\n        return sys_futex_time64(uaddr, op, val, timeout, uaddr2, val3);\n    }\n#endif",
+        1,
+    )
+    source = source.replace(
+        "#if defined(__NR_futex)\n    /* old function on 32bit arch */\n    return sys_futex(uaddr, op, val, timeout, uaddr2, val3);\n#endif",
+        "#if defined(__NR_futex)\n#ifdef CONFIG_FREEBSD\n    return safe_futex(uaddr, op, val, timeout, uaddr2, val3);\n#else\n    /* old function on 32bit arch */\n    return sys_futex(uaddr, op, val, timeout, uaddr2, val3);\n#endif\n#endif",
+        1,
+    )
+
+    path.write_text(source, encoding="utf-8", newline="\n")
+
+
 def patch_freebsd_safe_syscalls(root: Path) -> None:
     """Translate QEMU's Linux-numbered safe syscalls to the FreeBSD ABI."""
     path = root / "linux-user/syscall.c"
@@ -368,7 +673,11 @@ def patch_freebsd_safe_syscalls(root: Path) -> None:
 #define QEMU_SAFE_SYSCALL_NR_semtimedop QEMU_SAFE_SYSCALL_NR_UNSUPPORTED
 #define QEMU_SAFE_SYSCALL_NR_mq_timedsend QEMU_SAFE_SYSCALL_NR_UNSUPPORTED
 #define QEMU_SAFE_SYSCALL_NR_mq_timedreceive QEMU_SAFE_SYSCALL_NR_UNSUPPORTED
+#ifdef SYS_copy_file_range
 #define QEMU_SAFE_SYSCALL_NR_copy_file_range SYS_copy_file_range
+#else
+#define QEMU_SAFE_SYSCALL_NR_copy_file_range QEMU_SAFE_SYSCALL_NR_UNSUPPORTED
+#endif
 #define QEMU_SAFE_SYSCALL_NR_fchmodat2 QEMU_SAFE_SYSCALL_NR_UNSUPPORTED
 #define QEMU_SAFE_SYSCALL_NR_ioctl SYS_ioctl
 #define QEMU_SAFE_SYSCALL_NR_fcntl SYS_fcntl
@@ -507,7 +816,7 @@ static int safe_futex(int *uaddr, int op, int val,
     case FUTEX_WAKE:
     case FUTEX_WAKE_BITSET:
         if (val < 0 || (command == FUTEX_WAKE_BITSET &&
-                        (uint32_t)val3 != FUTEX_BITSET_MATCH_ANY)) {
+                        (uint32_t)val3 != UINT32_MAX)) {
             errno = ENOSYS;
             return -1;
         }
@@ -2388,5 +2697,6 @@ def guard_errno_entries(root: Path) -> None:
                     encoding="utf-8", newline="\n")
 
 
+patch_freebsd_raw_syscalls(source_dir)
 patch_freebsd_safe_syscalls(source_dir)
 guard_errno_entries(source_dir)

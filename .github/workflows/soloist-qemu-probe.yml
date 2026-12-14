@@ -11,6 +11,7 @@ on:
       - toolchain/qemu/linux-user-smoke.S
       - toolchain/qemu/linux-user-signal-smoke.S
       - toolchain/qemu/linux-user-write-smoke.S
+      - toolchain/qemu/linux-user-getdents-smoke.S
       - toolchain/qemu/linux-user-network-smoke.c
   workflow_dispatch:
 
@@ -104,6 +105,8 @@ jobs:
           ld -m elf_x86_64 -static -e _start -o compat-out/linux-user-signal-smoke compat-out/linux-user-signal-smoke.o
           as --64 -o compat-out/linux-user-write-smoke.o toolchain/qemu/linux-user-write-smoke.S
           ld -m elf_x86_64 -static -e _start -o compat-out/linux-user-write-smoke compat-out/linux-user-write-smoke.o
+          as --64 -o compat-out/linux-user-getdents-smoke.o toolchain/qemu/linux-user-getdents-smoke.S
+          ld -m elf_x86_64 -static -e _start -o compat-out/linux-user-getdents-smoke compat-out/linux-user-getdents-smoke.o
           gcc -O2 -static -pthread -lrt -Wall -Wextra -Werror \
             -o compat-out/linux-user-network-smoke \
             toolchain/qemu/linux-user-network-smoke.c
@@ -191,6 +194,13 @@ jobs:
                   ./qemu-x86_64 "$repo/compat-out/linux-user-write-smoke" || true
                 tail -n 60 "$repo/compat-out/qemu-host-truss.log"
               fi
+              exit 1
+            fi
+            getdents_status=0
+            getdents_output="$(./qemu-x86_64 "$repo/compat-out/linux-user-getdents-smoke" 2>&1)" || getdents_status=$?
+            printf 'Linux getdents smoke exit=%s output=%s\n' "$getdents_status" "$getdents_output"
+            if test "$getdents_status" -ne 0 || test "$getdents_output" != "qemu-linux-user-getdents-ok"; then
+              ./qemu-x86_64 -strace "$repo/compat-out/linux-user-getdents-smoke" || true
               exit 1
             fi
             network_status=0
