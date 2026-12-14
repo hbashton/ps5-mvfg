@@ -1,0 +1,56 @@
+name: Build PS5 native x86 execution probe
+
+on:
+  push:
+    branches:
+      - codex/gta6fm-mvfg-v09-integration
+    paths:
+      - .github/workflows/native-x86-probe.yml
+      - toolchain/native-x86/**
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  ps5-native-x86-probe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Check out GTA6-FM sources
+        uses: actions/checkout@v4
+
+      - name: Download and verify PS5 SDK v0.50
+        run: |
+          set -eu
+          archive="$RUNNER_TEMP/ps5-payload-sdk-v0.50.zip"
+          curl --fail --location --retry 3 \
+            https://github.com/ps5-payload-dev/sdk/releases/download/v0.50/ps5-payload-sdk.zip \
+            --output "$archive"
+          echo '2993a69e52fea04a32bf1753318fc60b3f918ab635bdf946870e7d1849557bb2  '"$archive" | sha256sum --check
+          mkdir -p "$RUNNER_TEMP/ps5-sdk"
+          unzip -q "$archive" -d "$RUNNER_TEMP/ps5-sdk"
+          test -x "$RUNNER_TEMP/ps5-sdk/ps5-payload-sdk/bin/prospero-clang"
+
+      - name: Build native x86 syscall interception probe
+        env:
+          PS5_PAYLOAD_SDK: ${{ runner.temp }}/ps5-sdk/ps5-payload-sdk
+        run: |
+          set -eu
+          bash toolchain/native-x86/build-probe.sh \
+            "$RUNNER_TEMP/ps5-linux-native-probe.elf"
+          readelf -l "$RUNNER_TEMP/ps5-linux-native-probe.elf" \
+            | tee "$RUNNER_TEMP/ps5-linux-native-probe.program-headers.txt"
+
+      - name: Upload native x86 probe and build evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: ps5-native-x86-probe-${{ github.sha }}
+          if-no-files-found: error
+          path: |
+            ${{ runner.temp }}/ps5-linux-native-probe.elf
+            ${{ runner.temp }}/ps5-linux-native-probe.elf.header.txt
+            ${{ runner.temp }}/ps5-linux-native-probe.elf.dynamic.txt
+            ${{ runner.temp }}/ps5-linux-native-probe.elf.sha256.txt
+            ${{ runner.temp }}/ps5-linux-native-probe.program-headers.txt
+            toolchain/native-x86/README.md
