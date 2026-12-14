@@ -194,6 +194,12 @@ jobs:
           test -f "$GITHUB_WORKSPACE/toolchain/qemu/ps5-compat/endian.h"
           test -f "$prefix/include/sys/inotify.h"
           test -f "$prefix/lib/libinotify.a"
+          # FreeBSD keeps POSIX realtime functions in libc; QEMU and some
+          # static dependencies still request the conventional -lrt name.
+          if [ ! -f "$prefix/lib/librt.a" ]; then
+            "$sdk/bin/prospero-ar" rcs "$prefix/lib/librt.a"
+          fi
+          test -f "$prefix/lib/librt.a"
           mkdir "$qemu_src/build"
           cd "$qemu_src/build"
           compat_flags='-Wl,--wrap=mmap -Wl,--wrap=munmap -Wl,--wrap=getcontext -Wl,--wrap=makecontext -Wl,--wrap=swapcontext'
@@ -246,6 +252,7 @@ jobs:
             echo 'QEMU PS5 memfd temporary-file fallback from GTA6-FM revision '"$(git rev-parse HEAD)"
             echo 'QEMU PS5 CLOCK_BOOTTIME compatibility patch from GTA6-FM revision '"$(git rev-parse HEAD)"
             echo 'QEMU PS5 endian.h to sys/endian.h compatibility shim from GTA6-FM revision '"$(git rev-parse HEAD)"
+            echo 'PS5 librt.a alias: empty archive; POSIX realtime symbols resolve from libc'
             echo 'PS5 SDK https://github.com/ps5-payload-dev/sdk/releases/tag/v0.50 sha256=2993a69e52fea04a32bf1753318fc60b3f918ab635bdf946870e7d1849557bb2'
           } > "$RUNNER_TEMP/qemu-ps5-source-manifest.txt"
           sha256sum "$RUNNER_TEMP/qemu-x86_64-ps5.elf" > "$RUNNER_TEMP/qemu-ps5-sha256.txt"
