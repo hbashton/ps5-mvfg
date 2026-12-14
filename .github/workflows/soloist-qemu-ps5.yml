@@ -151,6 +151,9 @@ jobs:
           python3 toolchain/qemu/patch-linux-user-freebsd-signals.py "$qemu_src"
           python3 toolchain/qemu/patch-ps5-soloist-defaults.py "$qemu_src/linux-user/main.c"
           python3 toolchain/qemu/patch-ps5-soloist-defaults.py "$qemu_src/linux-user/main.c"
+          python3 toolchain/qemu/patch-qemu-clock-boottime-ps5.py "$qemu_src/linux-user/main.c"
+          python3 toolchain/qemu/patch-qemu-clock-boottime-ps5.py "$qemu_src/linux-user/main.c"
+          grep -Fq 'clock_gettime(CLOCK_MONOTONIC, &bt)' "$qemu_src/linux-user/main.c"
           grep -Fq 'O_RDONLY | O_CLOEXEC | O_NOFOLLOW' "$qemu_src/linux-user/main.c"
           test "$(grep -Fc 'GTA6-FM: run the console-local PipeWire and Soloist modes.' "$qemu_src/linux-user/main.c")" -eq 1
           mkdir "$qemu_src/build"
@@ -198,6 +201,7 @@ jobs:
             echo 'epoll-shim PS5 Capsicum feature-probe patch from GTA6-FM revision '"$(git rev-parse HEAD)"
             echo 'QEMU PS5 mmap-min-addr fallback from GTA6-FM revision '"$(git rev-parse HEAD)"
             echo 'QEMU PS5 inotify UAPI types patch from GTA6-FM revision '"$(git rev-parse HEAD)"
+            echo 'QEMU PS5 CLOCK_BOOTTIME compatibility patch from GTA6-FM revision '"$(git rev-parse HEAD)"
             echo 'PS5 SDK https://github.com/ps5-payload-dev/sdk/releases/tag/v0.50 sha256=2993a69e52fea04a32bf1753318fc60b3f918ab635bdf946870e7d1849557bb2'
           } > "$RUNNER_TEMP/qemu-ps5-source-manifest.txt"
           sha256sum "$RUNNER_TEMP/qemu-x86_64-ps5.elf" > "$RUNNER_TEMP/qemu-ps5-sha256.txt"
