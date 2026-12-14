@@ -47,8 +47,7 @@ jobs:
               --disable-sdl \
               --disable-vnc \
               --disable-curses \
-              --disable-werror \
-              --disable-zlib
+              --disable-werror
             gmake -j2 qemu-x86_64
             mkdir -p "$repo/compat-out"
             cp qemu-x86_64 "$repo/compat-out/qemu-x86_64-freebsd"
