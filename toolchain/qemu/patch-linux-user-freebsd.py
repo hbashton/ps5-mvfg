@@ -789,6 +789,34 @@ stub_freebsd_sysv_dispatch(source_dir)
 replace_once(
     source_dir,
     "linux-user/syscall.c",
+    "#include <linux/netlink.h>",
+    """#include <linux/netlink.h>
+#ifdef CONFIG_FREEBSD
+/* Linux guest netlink family values; PS5 has no native netlink sockets. */
+#ifndef AF_NETLINK
+#define AF_NETLINK 16
+#endif
+#ifndef PF_NETLINK
+#define PF_NETLINK AF_NETLINK
+#endif
+#endif""",
+)
+replace_once(
+    source_dir,
+    "linux-user/syscall.c",
+    "case TARGET_SO_DOMAIN:\n            optname = SO_DOMAIN;\n            goto int_case;",
+    """case TARGET_SO_DOMAIN:
+#ifdef CONFIG_FREEBSD
+            /* PS5's socket API does not expose SO_DOMAIN. */
+            return -TARGET_ENOPROTOOPT;
+#else
+            optname = SO_DOMAIN;
+            goto int_case;
+#endif""",
+)
+replace_once(
+    source_dir,
+    "linux-user/syscall.c",
     "{ TARGET_O_SYNC,      TARGET_O_DSYNC,     O_SYNC,      O_DSYNC,     },",
     "/* PS5 has no O_DSYNC; its O_SYNC is the safe stronger equivalent. */\n"
     "  { TARGET_O_SYNC,      TARGET_O_DSYNC,     O_SYNC,      O_SYNC,      },",
@@ -802,6 +830,96 @@ replace_once(
 #include <sys/ttycom.h>
 #endif
 #define winsize host_winsize""",
+)
+replace_once(
+    source_dir,
+    "include/qemu/memfd.h",
+    "#if defined CONFIG_LINUX && !defined CONFIG_MEMFD\nint memfd_create(const char *name, unsigned int flags);\n#endif",
+    "#if (defined CONFIG_LINUX && !defined CONFIG_MEMFD) || defined CONFIG_FREEBSD\n"
+    "int memfd_create(const char *name, unsigned int flags);\n"
+    "#endif",
+)
+replace_once(
+    source_dir,
+    "util/memfd.c",
+    """#if defined CONFIG_LINUX && !defined CONFIG_MEMFD
+#include <sys/syscall.h>
+#include <asm/unistd.h>
+
+int memfd_create(const char *name, unsigned int flags)
+{
+#ifdef __NR_memfd_create
+    return syscall(__NR_memfd_create, name, flags);
+#else
+    errno = ENOSYS;
+    return -1;
+#endif
+}
+#endif""",
+    """#if defined CONFIG_LINUX && !defined CONFIG_MEMFD
+#include <sys/syscall.h>
+#include <asm/unistd.h>
+
+int memfd_create(const char *name, unsigned int flags)
+{
+#ifdef __NR_memfd_create
+    return syscall(__NR_memfd_create, name, flags);
+#else
+    errno = ENOSYS;
+    return -1;
+#endif
+}
+#elif defined CONFIG_FREEBSD
+/* PS5 has no memfd_create. Use an unlinked temporary file as its backing. */
+#ifndef MFD_NOEXEC_SEAL
+#define MFD_NOEXEC_SEAL 0x0008U
+#endif
+int memfd_create(const char *name, unsigned int flags)
+{
+    gchar *filename;
+    int fd, fdflags, saved_errno;
+    const unsigned int supported = MFD_CLOEXEC | MFD_ALLOW_SEALING |
+                                   MFD_NOEXEC_SEAL;
+
+    (void)name;
+    if (flags & MFD_HUGETLB) {
+        errno = ENOSYS;
+        return -1;
+    }
+    if (flags & ~supported) {
+        errno = EINVAL;
+        return -1;
+    }
+
+    filename = g_strdup_printf("%s/qemu-memfd-XXXXXX", g_get_tmp_dir());
+    fd = mkstemp(filename);
+    if (fd < 0) {
+        saved_errno = errno;
+        g_free(filename);
+        errno = saved_errno;
+        return -1;
+    }
+    if (unlink(filename) != 0) {
+        saved_errno = errno;
+        close(fd);
+        g_free(filename);
+        errno = saved_errno;
+        return -1;
+    }
+    g_free(filename);
+
+    if (flags & MFD_CLOEXEC) {
+        fdflags = fcntl(fd, F_GETFD);
+        if (fdflags < 0 || fcntl(fd, F_SETFD, fdflags | FD_CLOEXEC) < 0) {
+            saved_errno = errno;
+            close(fd);
+            errno = saved_errno;
+            return -1;
+        }
+    }
+    return fd;
+}
+#endif""",
 )
 replace_once(
     source_dir,
