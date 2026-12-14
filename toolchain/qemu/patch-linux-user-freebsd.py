@@ -123,6 +123,22 @@ if len(sys.argv) != 2:
 source_dir = Path(sys.argv[1])
 replace_once(
     source_dir,
+    "linux-user/uname.c",
+    "#ifdef _GNU_SOURCE\n  COPY_UTSNAME_FIELD(buf->domainname, uts_buf.domainname);\n#endif",
+    """#ifdef _GNU_SOURCE
+#ifdef CONFIG_FREEBSD
+  /* FreeBSD's utsname has no domainname member; Linux guests see an empty one. */
+  {
+      char domainname[sizeof(buf->domainname)] = {0};
+      COPY_UTSNAME_FIELD(buf->domainname, domainname);
+  }
+#else
+  COPY_UTSNAME_FIELD(buf->domainname, uts_buf.domainname);
+#endif
+#endif""",
+)
+replace_once(
+    source_dir,
     "linux-user/syscall.c",
     "#include <sys/fsuid.h>",
     """#ifdef CONFIG_FREEBSD

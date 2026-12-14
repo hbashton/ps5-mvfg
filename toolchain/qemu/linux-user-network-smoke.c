@@ -10,6 +10,7 @@
 #include <string.h>
 #include <sys/epoll.h>
 #include <sys/socket.h>
+#include <sys/utsname.h>
 #include <unistd.h>
 
 static int listener_fd = -1;
@@ -82,6 +83,10 @@ int main(void)
 	int thread_started = 0;
 	void *thread_result = NULL;
 	struct sockaddr_in address;
+	struct utsname guest_name;
+	if (uname(&guest_name) != 0 || guest_name.domainname[0] != '\0' ||
+	    memchr(guest_name.domainname, '\0', sizeof(guest_name.domainname)) == NULL)
+		goto done;
 	memset(&address, 0, sizeof(address));
 	address.sin_family = AF_INET;
 	address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
