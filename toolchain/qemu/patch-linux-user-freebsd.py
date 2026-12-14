@@ -15,6 +15,17 @@ def replace_once(root: Path, relative: str, old: str, new: str) -> None:
     path.write_text(source.replace(old, new, 1), encoding="utf-8", newline="\n")
 
 
+def replace_all(root: Path, relative: str, old: str, new: str, expected: int) -> None:
+    path = root / relative
+    source = path.read_text(encoding="utf-8")
+    count = source.count(old)
+    if count != expected:
+        raise SystemExit(
+            f"expected {expected} QEMU patch points in {relative}, found {count}"
+        )
+    path.write_text(source.replace(old, new), encoding="utf-8", newline="\n")
+
+
 if len(sys.argv) != 2:
     raise SystemExit("usage: patch-linux-user-freebsd.py QEMU_SOURCE_DIR")
 
@@ -332,19 +343,66 @@ struct in_pktinfo {
 #ifndef SO_PEERSEC
 #define SO_PEERSEC (-1)
 #endif
+#ifndef SOCK_PACKET
+#define SOCK_PACKET 10
+#endif
+#ifndef UIO_MAXIOV
+#define UIO_MAXIOV 1024
+#endif
+/* FreeBSD's user-visible ipc_perm uses key/seq, and seminfo is kernel-only. */
+#define QEMU_HOST_IPC_KEY(ip) ((ip)->key)
+#define QEMU_HOST_IPC_SEQ(ip) ((ip)->seq)
+struct seminfo {
+    int semmap, semmni, semmns, semmnu, semmsl;
+    int semopm, semume, semusz, semvmx, semaem;
+};
 #endif""",
 )
-replace_once(
+replace_all(
     source_dir,
     "linux-user/syscall.c",
-    "        case IP_ROUTER_ALERT:\n        case IP_RECVOPTS:\n        case IP_RETOPTS:\n        case IP_PKTINFO:\n        case IP_MTU_DISCOVER:\n        case IP_RECVERR:\n        case IP_RECVTOS:",
-    "#ifndef CONFIG_FREEBSD\n        case IP_ROUTER_ALERT:\n        case IP_RECVOPTS:\n        case IP_RETOPTS:\n        case IP_PKTINFO:\n        case IP_MTU_DISCOVER:\n        case IP_RECVERR:\n        case IP_RECVTOS:\n#endif",
+    "    case SOL_IP:\n        switch(optname) {",
+    "    case SOL_IP:\n#ifdef CONFIG_FREEBSD\n        ret = -TARGET_ENOPROTOOPT;\n        break;\n#else\n        switch(optname) {",
+    2,
+)
+replace_all(
+    source_dir,
+    "linux-user/syscall.c",
+    "\n        break;\n    case SOL_IPV6:",
+    "\n        break;\n#endif\n    case SOL_IPV6:",
+    2,
+)
+replace_all(
+    source_dir,
+    "linux-user/syscall.c",
+    "host_ip->__key",
+    "QEMU_HOST_IPC_KEY(host_ip)",
+    2,
+)
+replace_all(
+    source_dir,
+    "linux-user/syscall.c",
+    "host_ip->__seq",
+    "QEMU_HOST_IPC_SEQ(host_ip)",
+    4,
 )
 replace_once(
     source_dir,
     "linux-user/syscall.c",
-    "        case IP_ROUTER_ALERT:\n        case IP_RECVOPTS:\n        case IP_RETOPTS:\n        case IP_PKTINFO:\n        case IP_MTU_DISCOVER:\n        case IP_RECVERR:\n        case IP_RECVTOS:",
-    "#ifndef CONFIG_FREEBSD\n        case IP_ROUTER_ALERT:\n        case IP_RECVOPTS:\n        case IP_RETOPTS:\n        case IP_PKTINFO:\n        case IP_MTU_DISCOVER:\n        case IP_RECVERR:\n        case IP_RECVTOS:\n#endif",
+    "\tcase IPC_INFO:\n\tcase SEM_INFO:\n            arg.__buf = &seminfo;\n            ret = get_errno(semctl(semid, semnum, cmd, arg));\n            err = host_to_target_seminfo(target_su.__buf, &seminfo);\n            if (err)\n                return err;\n            break;",
+    "\tcase IPC_INFO:\n\tcase SEM_INFO:\n#ifdef CONFIG_FREEBSD\n            ret = -TARGET_ENOSYS;\n#else\n            arg.__buf = &seminfo;\n            ret = get_errno(semctl(semid, semnum, cmd, arg));\n            if (ret >= 0) {\n                err = host_to_target_seminfo(target_su.__buf, &seminfo);\n                if (err)\n                    return err;\n            }\n#endif\n            break;",
+)
+replace_once(
+    source_dir,
+    "linux-user/syscall.c",
+    "    case IPC_INFO:\n    case MSG_INFO:\n        ret = get_errno(msgctl(msgid, cmd, (struct msqid_ds *)&msginfo));\n        if (host_to_target_msginfo(ptr, &msginfo))\n            return -TARGET_EFAULT;\n        break;",
+    "    case IPC_INFO:\n    case MSG_INFO:\n#ifdef CONFIG_FREEBSD\n        ret = -TARGET_ENOSYS;\n#else\n        ret = get_errno(msgctl(msgid, cmd, (struct msqid_ds *)&msginfo));\n        if (ret >= 0 && host_to_target_msginfo(ptr, &msginfo))\n            return -TARGET_EFAULT;\n#endif\n        break;",
+)
+replace_once(
+    source_dir,
+    "linux-user/syscall.c",
+    "    case IPC_INFO:\n        ret = get_errno(shmctl(shmid, cmd, (struct shmid_ds *)&shminfo));\n        if (host_to_target_shminfo(buf, &shminfo))\n            return -TARGET_EFAULT;\n        break;\n    case SHM_INFO:\n        ret = get_errno(shmctl(shmid, cmd, (struct shmid_ds *)&shm_info));\n        if (host_to_target_shm_info(buf, &shm_info))\n            return -TARGET_EFAULT;\n        break;",
+    "    case IPC_INFO:\n#ifdef CONFIG_FREEBSD\n        ret = -TARGET_ENOSYS;\n#else\n        ret = get_errno(shmctl(shmid, cmd, (struct shmid_ds *)&shminfo));\n        if (ret >= 0 && host_to_target_shminfo(buf, &shminfo))\n            return -TARGET_EFAULT;\n#endif\n        break;\n    case SHM_INFO:\n#ifdef CONFIG_FREEBSD\n        ret = -TARGET_ENOSYS;\n#else\n        ret = get_errno(shmctl(shmid, cmd, (struct shmid_ds *)&shm_info));\n        if (ret >= 0 && host_to_target_shm_info(buf, &shm_info))\n            return -TARGET_EFAULT;\n#endif\n        break;",
 )
 replace_once(
     source_dir,
