@@ -100,6 +100,12 @@ replace_once(
 )
 replace_once(
     source_dir,
+    "linux-user/fd-trans.c",
+    "#include <linux/unistd.h>",
+    "#ifdef CONFIG_LINUX\n#include <linux/unistd.h>\n#endif",
+)
+replace_once(
+    source_dir,
     "meson.build",
     "util_ss = ss.source_set()\n",
     "util_ss = ss.source_set()\nif host_os == 'freebsd'\n  util_ss.add(epoll_shim_dep)\nendif\n",
