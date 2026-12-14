@@ -270,6 +270,9 @@ replace_once(
 #ifndef SOL_ICMPV6
 #define SOL_ICMPV6 58
 #endif
+#ifndef SOL_RAW
+#define SOL_RAW 255
+#endif
 #ifndef SOL_ALG
 #define SOL_ALG 279
 #endif
@@ -298,7 +301,50 @@ struct in_pktinfo {
     struct in_addr ipi_addr;
 };
 #endif
+/* Avoid interpreting Linux-only option numbers as unrelated FreeBSD options. */
+#ifndef SO_ATTACH_FILTER
+#define SO_ATTACH_FILTER (-1)
+#endif
+#ifndef SO_BINDTODEVICE
+#define SO_BINDTODEVICE (-1)
+#endif
+#ifndef SO_SNDBUFFORCE
+#define SO_SNDBUFFORCE SO_SNDBUF
+#endif
+#ifndef SO_RCVBUFFORCE
+#define SO_RCVBUFFORCE SO_RCVBUF
+#endif
+#ifndef SO_NO_CHECK
+#define SO_NO_CHECK (-1)
+#endif
+#ifndef SO_PRIORITY
+#define SO_PRIORITY (-1)
+#endif
+#ifndef SO_PASSCRED
+#define SO_PASSCRED (-1)
+#endif
+#ifndef SO_PASSSEC
+#define SO_PASSSEC (-1)
+#endif
+#ifndef SO_PEERCRED
+#define SO_PEERCRED (-1)
+#endif
+#ifndef SO_PEERSEC
+#define SO_PEERSEC (-1)
+#endif
 #endif""",
+)
+replace_once(
+    source_dir,
+    "linux-user/syscall.c",
+    "        case IP_ROUTER_ALERT:\n        case IP_RECVOPTS:\n        case IP_RETOPTS:\n        case IP_PKTINFO:\n        case IP_MTU_DISCOVER:\n        case IP_RECVERR:\n        case IP_RECVTOS:",
+    "#ifndef CONFIG_FREEBSD\n        case IP_ROUTER_ALERT:\n        case IP_RECVOPTS:\n        case IP_RETOPTS:\n        case IP_PKTINFO:\n        case IP_MTU_DISCOVER:\n        case IP_RECVERR:\n        case IP_RECVTOS:\n#endif",
+)
+replace_once(
+    source_dir,
+    "linux-user/syscall.c",
+    "        case IP_ROUTER_ALERT:\n        case IP_RECVOPTS:\n        case IP_RETOPTS:\n        case IP_PKTINFO:\n        case IP_MTU_DISCOVER:\n        case IP_RECVERR:\n        case IP_RECVTOS:",
+    "#ifndef CONFIG_FREEBSD\n        case IP_ROUTER_ALERT:\n        case IP_RECVOPTS:\n        case IP_RETOPTS:\n        case IP_PKTINFO:\n        case IP_MTU_DISCOVER:\n        case IP_RECVERR:\n        case IP_RECVTOS:\n#endif",
 )
 replace_once(
     source_dir,
