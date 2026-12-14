@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <linux/futex.h>
 #include <sys/epoll.h>
 #include <sys/inotify.h>
 #include <sys/socket.h>
@@ -18,8 +19,37 @@
 #include <unistd.h>
 
 static int listener_fd = -1;
+static int futex_word;
 static const char request_text[] = "connect-smoke";
 static const char response_text[] = "ok";
+
+static void *wake_futex_waiter(void *unused)
+{
+	(void)unused;
+	const struct timespec delay = { .tv_sec = 0, .tv_nsec = 10000000 };
+	(void)nanosleep(&delay, NULL);
+	__atomic_store_n(&futex_word, 1, __ATOMIC_RELEASE);
+	(void)syscall(SYS_futex, &futex_word,
+		      FUTEX_WAKE | FUTEX_PRIVATE_FLAG, 1, NULL, NULL, 0);
+	return NULL;
+}
+
+static int check_futex_wait_wake(void)
+{
+	pthread_t waiter;
+	if (pthread_create(&waiter, NULL, wake_futex_waiter, NULL) != 0)
+		return -1;
+	while (__atomic_load_n(&futex_word, __ATOMIC_ACQUIRE) == 0) {
+		const struct timespec timeout = { .tv_sec = 1, .tv_nsec = 0 };
+		long result = syscall(SYS_futex, &futex_word,
+				     FUTEX_WAIT | FUTEX_PRIVATE_FLAG, 0,
+				     &timeout, NULL, 0);
+		if (result < 0 && errno != EAGAIN && errno != EINTR &&
+		    errno != ETIMEDOUT)
+			return -1;
+	}
+	return pthread_join(waiter, NULL);
+}
 
 static int expect_enosys(long syscall_number)
 {
@@ -118,6 +148,8 @@ int main(void)
 	struct utsname guest_name;
 	if (uname(&guest_name) != 0 || guest_name.domainname[0] != '\0' ||
 	    memchr(guest_name.domainname, '\0', sizeof(guest_name.domainname)) == NULL)
+		goto done;
+	if (check_futex_wait_wake() != 0)
 		goto done;
 	if (check_guest_compat() != 0)
 		goto done;

@@ -192,6 +192,7 @@ static int qemu_freebsd_unsupported_linux_syscall(void)
 #define tee(...) qemu_freebsd_unsupported_linux_syscall()
 #define vmsplice(...) qemu_freebsd_unsupported_linux_syscall()
 #include <sys/syscall.h>
+#include <sys/umtx.h>
 struct qemu_freebsd_timer {
     int kernel_id;
 };
@@ -308,6 +309,300 @@ static int qemu_freebsd_readahead(int fd, off_t offset, size_t count)
 #define QEMU_HOST_STATFS_FRSIZE(s) ((s).f_frsize)
 #endif""",
 )
+def patch_freebsd_safe_syscalls(root: Path) -> None:
+    """Translate QEMU's Linux-numbered safe syscalls to the FreeBSD ABI."""
+    path = root / "linux-user/syscall.c"
+    source = path.read_text(encoding="utf-8")
+    marker = "/* QEMU_FREEBSD_SAFE_SYSCALL_HOST_NUMBERS */"
+    if marker in source:
+        raise SystemExit("FreeBSD safe syscall mapping already applied")
+
+    anchor = "#define safe_syscall0(type, name) \\\n"
+    if source.count(anchor) != 1:
+        raise SystemExit("expected one QEMU safe syscall macro block")
+
+    mapping = r'''#ifdef CONFIG_FREEBSD
+/* QEMU_FREEBSD_SAFE_SYSCALL_HOST_NUMBERS */
+/* safe_syscall enters the native kernel directly, so Linux __NR values are
+ * wrong here. Use FreeBSD SYS_* values for ABI-compatible calls and return
+ * ENOSYS for calls that require a dedicated adapter. */
+#define QEMU_SAFE_SYSCALL_NR(name) QEMU_SAFE_SYSCALL_NR_##name
+#define QEMU_SAFE_SYSCALL_NR_UNSUPPORTED SYS_MAXSYSCALL
+#define QEMU_SAFE_SYSCALL_NR_read SYS_read
+#define QEMU_SAFE_SYSCALL_NR_write SYS_write
+#define QEMU_SAFE_SYSCALL_NR_openat SYS_openat
+#define QEMU_SAFE_SYSCALL_NR_openat2 QEMU_SAFE_SYSCALL_NR_UNSUPPORTED
+#define QEMU_SAFE_SYSCALL_NR_wait4 SYS_wait4
+#define QEMU_SAFE_SYSCALL_NR_waitid QEMU_SAFE_SYSCALL_NR_UNSUPPORTED
+#define QEMU_SAFE_SYSCALL_NR_execve SYS_execve
+#define QEMU_SAFE_SYSCALL_NR_execveat QEMU_SAFE_SYSCALL_NR_UNSUPPORTED
+#define QEMU_SAFE_SYSCALL_NR_pselect6 SYS_pselect
+#define QEMU_SAFE_SYSCALL_NR_ppoll SYS_ppoll
+#define QEMU_SAFE_SYSCALL_NR_epoll_pwait QEMU_SAFE_SYSCALL_NR_UNSUPPORTED
+#define QEMU_SAFE_SYSCALL_NR_epoll_pwait2 QEMU_SAFE_SYSCALL_NR_UNSUPPORTED
+#define QEMU_SAFE_SYSCALL_NR_futex QEMU_SAFE_SYSCALL_NR_UNSUPPORTED
+#define QEMU_SAFE_SYSCALL_NR_futex_time64 QEMU_SAFE_SYSCALL_NR_UNSUPPORTED
+#define QEMU_SAFE_SYSCALL_NR_rt_sigsuspend SYS_sigsuspend
+#define QEMU_SAFE_SYSCALL_NR_kill SYS_kill
+#define QEMU_SAFE_SYSCALL_NR_tkill SYS_thr_kill
+#define QEMU_SAFE_SYSCALL_NR_tgkill SYS_thr_kill2
+#define QEMU_SAFE_SYSCALL_NR_readv SYS_readv
+#define QEMU_SAFE_SYSCALL_NR_writev SYS_writev
+#define QEMU_SAFE_SYSCALL_NR_preadv SYS_preadv
+#define QEMU_SAFE_SYSCALL_NR_pwritev SYS_pwritev
+#define QEMU_SAFE_SYSCALL_NR_preadv2 QEMU_SAFE_SYSCALL_NR_UNSUPPORTED
+#define QEMU_SAFE_SYSCALL_NR_pwritev2 QEMU_SAFE_SYSCALL_NR_UNSUPPORTED
+#define QEMU_SAFE_SYSCALL_NR_connect SYS_connect
+#define QEMU_SAFE_SYSCALL_NR_sendto SYS_sendto
+#define QEMU_SAFE_SYSCALL_NR_recvfrom SYS_recvfrom
+#define QEMU_SAFE_SYSCALL_NR_sendmsg SYS_sendmsg
+#define QEMU_SAFE_SYSCALL_NR_recvmsg SYS_recvmsg
+#define QEMU_SAFE_SYSCALL_NR_flock SYS_flock
+#define QEMU_SAFE_SYSCALL_NR_rt_sigtimedwait SYS_sigtimedwait
+#define QEMU_SAFE_SYSCALL_NR_accept4 SYS_accept4
+#define QEMU_SAFE_SYSCALL_NR_nanosleep SYS_nanosleep
+#define QEMU_SAFE_SYSCALL_NR_clock_nanosleep SYS_clock_nanosleep
+#define QEMU_SAFE_SYSCALL_NR_ipc QEMU_SAFE_SYSCALL_NR_UNSUPPORTED
+#define QEMU_SAFE_SYSCALL_NR_msgsnd QEMU_SAFE_SYSCALL_NR_UNSUPPORTED
+#define QEMU_SAFE_SYSCALL_NR_msgrcv QEMU_SAFE_SYSCALL_NR_UNSUPPORTED
+#define QEMU_SAFE_SYSCALL_NR_semtimedop QEMU_SAFE_SYSCALL_NR_UNSUPPORTED
+#define QEMU_SAFE_SYSCALL_NR_mq_timedsend QEMU_SAFE_SYSCALL_NR_UNSUPPORTED
+#define QEMU_SAFE_SYSCALL_NR_mq_timedreceive QEMU_SAFE_SYSCALL_NR_UNSUPPORTED
+#define QEMU_SAFE_SYSCALL_NR_copy_file_range SYS_copy_file_range
+#define QEMU_SAFE_SYSCALL_NR_fchmodat2 QEMU_SAFE_SYSCALL_NR_UNSUPPORTED
+#define QEMU_SAFE_SYSCALL_NR_ioctl SYS_ioctl
+#define QEMU_SAFE_SYSCALL_NR_fcntl SYS_fcntl
+#else
+#define QEMU_SAFE_SYSCALL_NR(name) __NR_##name
+#endif
+
+'''
+    source = source.replace(anchor, mapping + anchor, 1)
+
+    linux_nr = "safe_syscall(__NR_##name"
+    if source.count(linux_nr) != 7:
+        raise SystemExit(
+            f"expected seven QEMU safe syscall number expansions, found {source.count(linux_nr)}"
+        )
+    source = source.replace(linux_nr, "safe_syscall(QEMU_SAFE_SYSCALL_NR(name)")
+
+    pselect = r'''safe_syscall6(int, pselect6, int, nfds, fd_set *, readfds, fd_set *, writefds, \
+              fd_set *, exceptfds, struct timespec *, timeout, void *, sig)'''
+    pselect_adapter = r'''#ifdef CONFIG_FREEBSD
+static int safe_pselect6(int nfds, fd_set *readfds, fd_set *writefds,
+                         fd_set *exceptfds, struct timespec *timeout, void *sig)
+{
+    sigset_t *set = NULL;
+    if (sig) {
+        memcpy(&set, sig, sizeof(set));
+    }
+    return safe_syscall(SYS_pselect, nfds, readfds, writefds, exceptfds,
+                        timeout, set);
+}
+#else
+''' + pselect + r'''
+#endif'''
+    if source.count(pselect) != 1:
+        raise SystemExit("expected one QEMU pselect6 safe wrapper")
+    source = source.replace(pselect, pselect_adapter, 1)
+
+    epoll = r'''safe_syscall6(int, epoll_pwait, int, epfd, struct epoll_event *, events,
+              int, maxevents, int, timeout,
+              const sigset_t *, sigmask, size_t, sigsetsize)
+safe_syscall6(int, epoll_pwait2, int, epfd, struct epoll_event *, events,
+              int, maxevents, struct timespec *, timeout_ts,
+              const sigset_t *, sigmask, size_t, sigsetsize)'''
+    epoll_adapter = r'''#ifdef CONFIG_FREEBSD
+static int safe_epoll_pwait(int epfd, struct epoll_event *events, int maxevents,
+                            int timeout, const sigset_t *sigmask,
+                            size_t sigsetsize)
+{
+    if (sigmask || sigsetsize) {
+        errno = ENOSYS;
+        return -1;
+    }
+    return epoll_wait(epfd, events, maxevents, timeout);
+}
+
+static int safe_epoll_pwait2(int epfd, struct epoll_event *events,
+                             int maxevents, struct timespec *timeout_ts,
+                             const sigset_t *sigmask, size_t sigsetsize)
+{
+    int timeout_ms = -1;
+    uint64_t timeout_ns;
+    if (sigmask || sigsetsize) {
+        errno = ENOSYS;
+        return -1;
+    }
+    if (timeout_ts) {
+        if (timeout_ts->tv_sec < 0 || timeout_ts->tv_nsec < 0 ||
+            timeout_ts->tv_nsec >= 1000000000L) {
+            errno = EINVAL;
+            return -1;
+        }
+        if (timeout_ts->tv_sec >= (INT_MAX / 1000)) {
+            timeout_ms = INT_MAX;
+        } else {
+            timeout_ns = (uint64_t)timeout_ts->tv_sec * 1000000000ULL +
+                         (uint64_t)timeout_ts->tv_nsec;
+            timeout_ns = (timeout_ns + 999999ULL) / 1000000ULL;
+            timeout_ms = timeout_ns > INT_MAX ? INT_MAX : (int)timeout_ns;
+        }
+    }
+    return epoll_wait(epfd, events, maxevents, timeout_ms);
+}
+#else
+''' + epoll + r'''
+#endif'''
+    if source.count(epoll) != 1:
+        raise SystemExit("expected one QEMU epoll safe wrapper block")
+    source = source.replace(epoll, epoll_adapter, 1)
+
+    futex = r'''#if defined(__NR_futex)
+safe_syscall6(int,futex,int *,uaddr,int,op,int,val, \
+              const struct timespec *,timeout,int *,uaddr2,int,val3)
+#endif
+#if defined(__NR_futex_time64)
+safe_syscall6(int,futex_time64,int *,uaddr,int,op,int,val, \
+              const struct timespec *,timeout,int *,uaddr2,int,val3)
+#endif'''
+    futex_adapter = r'''#if defined(__NR_futex)
+#ifdef CONFIG_FREEBSD
+static int safe_futex(int *uaddr, int op, int val,
+                      const struct timespec *timeout, int *uaddr2, int val3)
+{
+    int command = op & FUTEX_CMD_MASK;
+    bool private = (op & FUTEX_PRIVATE_FLAG) != 0;
+    int umtx_op;
+    void *timeout_size = NULL;
+    const void *timeout_arg = NULL;
+    struct _umtx_time absolute_timeout;
+
+    (void)uaddr2;
+    switch (command) {
+    case FUTEX_WAIT:
+    case FUTEX_WAIT_BITSET:
+        if (command == FUTEX_WAIT_BITSET && val3 == 0) {
+            errno = EINVAL;
+            return -1;
+        }
+        umtx_op = private ? UMTX_OP_WAIT_UINT_PRIVATE : UMTX_OP_WAIT_UINT;
+        if (timeout) {
+            if (command == FUTEX_WAIT_BITSET) {
+                absolute_timeout._timeout = *timeout;
+                absolute_timeout._flags = UMTX_ABSTIME;
+                absolute_timeout._clockid =
+                    (op & FUTEX_CLOCK_REALTIME) ? CLOCK_REALTIME : CLOCK_MONOTONIC;
+                timeout_size = (void *)(uintptr_t)sizeof(absolute_timeout);
+                timeout_arg = &absolute_timeout;
+            } else {
+                timeout_size = (void *)(uintptr_t)sizeof(*timeout);
+                timeout_arg = timeout;
+            }
+        }
+        return safe_syscall(SYS__umtx_op, uaddr, umtx_op, (u_long)(uint32_t)val,
+                            timeout_size, timeout_arg);
+    case FUTEX_WAKE:
+    case FUTEX_WAKE_BITSET:
+        if (val < 0 || (command == FUTEX_WAKE_BITSET &&
+                        (uint32_t)val3 != FUTEX_BITSET_MATCH_ANY)) {
+            errno = ENOSYS;
+            return -1;
+        }
+        umtx_op = private ? UMTX_OP_WAKE_PRIVATE : UMTX_OP_WAKE;
+        return safe_syscall(SYS__umtx_op, uaddr, umtx_op, (u_long)val,
+                            NULL, NULL);
+    default:
+        errno = ENOSYS;
+        return -1;
+    }
+}
+#else
+safe_syscall6(int,futex,int *,uaddr,int,op,int,val, \
+              const struct timespec *,timeout,int *,uaddr2,int,val3)
+#endif
+#endif
+#if defined(__NR_futex_time64)
+#ifndef CONFIG_FREEBSD
+safe_syscall6(int,futex_time64,int *,uaddr,int,op,int,val, \
+              const struct timespec *,timeout,int *,uaddr2,int,val3)
+#endif
+#endif'''
+    if source.count(futex) != 1:
+        raise SystemExit("expected one QEMU futex safe wrapper block")
+    source = source.replace(futex, futex_adapter, 1)
+
+    preadv = r'''safe_syscall5(ssize_t, preadv, int, fd, const struct iovec *, iov, int, iovcnt,
+              unsigned long, pos_l, unsigned long, pos_h)
+safe_syscall5(ssize_t, pwritev, int, fd, const struct iovec *, iov, int, iovcnt,
+              unsigned long, pos_l, unsigned long, pos_h)
+safe_syscall6(ssize_t, preadv2, int, fd, const struct iovec *, iov, int, iovcnt,
+              unsigned long, pos_l, unsigned long, pos_h, __kernel_rwf_t, flags)
+safe_syscall6(ssize_t, pwritev2, int, fd, const struct iovec *, iov,
+              int, iovcnt, unsigned long, pos_l, unsigned long, pos_h,
+              __kernel_rwf_t, flags)'''
+    preadv_adapter = r'''#ifdef CONFIG_FREEBSD
+static ssize_t safe_preadv(int fd, const struct iovec *iov, int iovcnt,
+                           unsigned long pos_l, unsigned long pos_h)
+{
+    uint64_t offset = ((uint64_t)(uint32_t)pos_h << 32) | (uint32_t)pos_l;
+    return safe_syscall(SYS_preadv, fd, iov, iovcnt, offset);
+}
+
+static ssize_t safe_pwritev(int fd, const struct iovec *iov, int iovcnt,
+                            unsigned long pos_l, unsigned long pos_h)
+{
+    uint64_t offset = ((uint64_t)(uint32_t)pos_h << 32) | (uint32_t)pos_l;
+    return safe_syscall(SYS_pwritev, fd, iov, iovcnt, offset);
+}
+
+static ssize_t safe_preadv2(int fd, const struct iovec *iov, int iovcnt,
+                            unsigned long pos_l, unsigned long pos_h,
+                            __kernel_rwf_t flags)
+{
+    if (flags) { errno = ENOSYS; return -1; }
+    return safe_preadv(fd, iov, iovcnt, pos_l, pos_h);
+}
+
+static ssize_t safe_pwritev2(int fd, const struct iovec *iov, int iovcnt,
+                             unsigned long pos_l, unsigned long pos_h,
+                             __kernel_rwf_t flags)
+{
+    if (flags) { errno = ENOSYS; return -1; }
+    return safe_pwritev(fd, iov, iovcnt, pos_l, pos_h);
+}
+#else
+''' + preadv + r'''
+#endif'''
+    if source.count(preadv) != 1:
+        raise SystemExit("expected one QEMU preadv safe wrapper block")
+    source = source.replace(preadv, preadv_adapter, 1)
+
+    source = source.replace(
+        "#define safe_ioctl(...) safe_syscall(__NR_ioctl, __VA_ARGS__)",
+        "#define safe_ioctl(...) safe_syscall(QEMU_SAFE_SYSCALL_NR(ioctl), __VA_ARGS__)",
+    )
+    fcntl = r'''#ifdef __NR_fcntl64
+#define safe_fcntl(...) safe_syscall(__NR_fcntl64, __VA_ARGS__)
+#else
+#define safe_fcntl(...) safe_syscall(__NR_fcntl, __VA_ARGS__)
+#endif'''
+    fcntl_adapter = r'''#ifdef CONFIG_FREEBSD
+#define safe_fcntl(...) safe_syscall(QEMU_SAFE_SYSCALL_NR(fcntl), __VA_ARGS__)
+#elif defined(__NR_fcntl64)
+#define safe_fcntl(...) safe_syscall(__NR_fcntl64, __VA_ARGS__)
+#else
+#define safe_fcntl(...) safe_syscall(__NR_fcntl, __VA_ARGS__)
+#endif'''
+    if source.count(fcntl) != 1:
+        raise SystemExit("expected one QEMU safe fcntl wrapper block")
+    source = source.replace(fcntl, fcntl_adapter, 1)
+    if "safe_syscall(__NR_ioctl" in source:
+        raise SystemExit("FreeBSD safe ioctl mapping was incomplete")
+
+    path.write_text(source, encoding="utf-8", newline="\n")
+
+
 replace_all(
     source_dir,
     "linux-user/syscall.c",
@@ -2091,4 +2386,5 @@ def guard_errno_entries(root: Path) -> None:
                     encoding="utf-8", newline="\n")
 
 
+patch_freebsd_safe_syscalls(source_dir)
 guard_errno_entries(source_dir)
