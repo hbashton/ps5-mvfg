@@ -128,6 +128,8 @@ Bassdrive DnB=http://bassdrive.radioca.st:8702/
 
 > **Note:** Only `http://` URLs work. HTTPS is not supported.
 
+Station connections and startup buffering have time limits. GTA6-FM skips failed entries and, when the active non-Spotify source is empty or all of its entries have failed, switches to Spotify. If Spotify is not connected yet, the Spotify source waits with the FM controls available; fix the station list and use Refresh to rescan it.
+
 Find free stations at [radio-browser.info](https://www.radio-browser.info/).
 
 ## Built-In Stations

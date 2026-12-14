@@ -236,7 +236,11 @@ static void fav_load(void) {
     while (fgets(l, sizeof l, f) && g_nfav < MAX_FAV) {
         size_t n = strlen(l);
         while (n && (l[n-1] == '\n' || l[n-1] == '\r')) l[--n] = 0;
-        if (n) g_favs[g_nfav++] = strdup(l);
+        if (n) {
+            char *copy = strdup(l);
+            if (copy) g_favs[g_nfav++] = copy;
+            else L("favorites: out of memory; skipping entry");
+        }
     }
     fclose(f);
 }
@@ -266,13 +270,29 @@ static void fav_toggle(const char *path) {
         }
     }
     if (g_nfav < MAX_FAV) {
-        g_favs[g_nfav++] = strdup(path);
-        fav_save();
+        char *copy = strdup(path);
+        if (copy) {
+            g_favs[g_nfav++] = copy;
+            fav_save();
+        } else L("favorites: out of memory; could not add entry");
     }
 }
 
 static char *g_tracks[MAXT];
 static int g_nt;
+static uint8_t g_track_failed[MAXT];
+
+static int track_add(const char *path) {
+    if (!path || !path[0] || g_nt < 0 || g_nt >= MAXT) return 0;
+    char *copy = strdup(path);
+    if (!copy) {
+        L("playlist: out of memory; skipping entry");
+        return 0;
+    }
+    g_tracks[g_nt++] = copy;
+    return 1;
+}
+
 static int ext_m3u(const char *p) {
     size_t n = strlen(p);
     return n > 4 && (!strcasecmp(p + n - 4, ".m3u") || !strcasecmp(p + n - 5, ".m3u8"));
@@ -296,9 +316,9 @@ static void load_m3u(const char *path, const char *dir) {
             if (extinf[0]) {
                 char entry[768];
                 snprintf(entry, sizeof entry, "%s=%s", extinf, l);
-                g_tracks[g_nt++] = strdup(entry);
+                track_add(entry);
             } else {
-                g_tracks[g_nt++] = strdup(l);
+                track_add(l);
             }
         } else {
             char p[512];
@@ -307,7 +327,7 @@ static void load_m3u(const char *path, const char *dir) {
             else
                 snprintf(p, sizeof p, "%s/%s", dir, l);
             if (vr_is_audio(p))
-                g_tracks[g_nt++] = strdup(p);
+                track_add(p);
         }
         extinf[0] = 0;
     }
@@ -333,7 +353,7 @@ static void scan(const char *dir) {
         if (e->d_name[0] == '.' || !vr_is_audio(e->d_name)) continue;
         char p[512];
         snprintf(p, sizeof p, "%s/%s", dir, e->d_name);
-        g_tracks[g_nt++] = strdup(p);
+        track_add(p);
     }
     closedir(d);
 }
@@ -368,9 +388,9 @@ static void load_stations(void) {
         if (!url) continue;
         char *eq = strchr(l, '=');
         if (eq && eq < url) {
-            g_tracks[g_nt++] = strdup(l);
+            track_add(l);
         } else {
-            g_tracks[g_nt++] = strdup(url);
+            track_add(url);
         }
     }
     fclose(f);
@@ -722,6 +742,7 @@ static void scan_categories(void) {
 static void reload_playlist(int cat) {
     for (int i = 0; i < g_nt; i++) { free(g_tracks[i]); g_tracks[i] = NULL; }
     g_nt = 0;
+    memset(g_track_failed, 0, sizeof g_track_failed);
     g_thumb_start = -1;
     switch (g_cats[cat].type) {
     case 0:
@@ -739,7 +760,7 @@ static void reload_playlist(int cat) {
         for (int i = 0; i < g_nfav && g_nt < MAXT; i++) {
             struct stat sb;
             if (stat(g_favs[i], &sb) == 0 || strchr(g_favs[i], '='))
-                g_tracks[g_nt++] = strdup(g_favs[i]);
+                track_add(g_favs[i]);
         }
         break;
     case 6: {
@@ -747,17 +768,13 @@ static void reload_playlist(int cat) {
         spotify_provider_get_snapshot(&ss);
         for (uint32_t i = 0; i < ss.favorite_count && g_nt < MAXT; i++) {
             if (!ss.favorites[i].uri[0]) continue;
-            char *track = strdup(ss.favorites[i].uri);
-            if (!track) { L("spotify: out of memory copying favorite URI"); break; }
-            g_tracks[g_nt++] = track;
+            if (!track_add(ss.favorites[i].uri)) break;
         }
         if (g_fm_picker_pending_spotify[0] && g_nt < MAXT) {
             int found = 0;
             for (int i = 0; i < g_nt; i++) if (!strcmp(g_tracks[i], g_fm_picker_pending_spotify)) found = 1;
             if (!found) {
-                char *track = strdup(g_fm_picker_pending_spotify);
-                if (!track) L("spotify: out of memory copying selected URI");
-                else g_tracks[g_nt++] = track;
+                track_add(g_fm_picker_pending_spotify);
             }
         }
     } break;
@@ -1461,7 +1478,7 @@ static int menu_event(int ev) {
 }
 
 // ---------------- commands ----------------
-enum { C_NONE, C_NEXT, C_PREV, C_STOP, C_RELOAD };
+enum { C_NONE, C_NEXT, C_PREV, C_STOP, C_RELOAD, C_STREAM_FAILED };
 static int g_paused;
 static int g_auto_pause;
 static int g_custom_active;
@@ -2057,6 +2074,35 @@ static void fm_apply_reload_request(void) {
     L("bridge: playlist loaded %s (%d tracks)", g_cats[g_cur_cat].name, g_nt);
 }
 
+/* Broken config entries should not trap GTA6-FM in an endless retry cycle.
+ * Once an empty non-Spotify source or every loaded entry has failed,
+ * switch to Spotify. If no Spotify device is available, its worker waits for
+ * Connect playback or a menu refresh while the FM menu remains responsive. */
+static int fallback_to_spotify_if_needed(void) {
+    if (g_cur_cat < 0 || g_cur_cat >= g_ncat) return 0;
+    if (g_cats[g_cur_cat].type == 6) return 0;
+
+    if (g_nt > 0) {
+        for (int i = 0; i < g_nt; i++) if (!g_track_failed[i]) return 0;
+    }
+
+    int spotify = -1;
+    for (int i = 0; i < g_ncat; i++) {
+        if (g_cats[i].type == 6) { spotify = i; break; }
+    }
+    if (spotify < 0 || spotify == g_cur_cat) return 0;
+
+    g_fm_pending_category = spotify;
+    g_fm_category_pending = 1;
+    g_fm_refresh_pending = 0;
+    fm_apply_reload_request();
+    if (g_cur_cat != spotify) return 0;
+
+    L("fallback: configured source entries are unavailable; Spotify selected and waiting for playback or refresh");
+    notify("Source unavailable. Spotify selected; connect Spotify or refresh in the FM menu.");
+    return 1;
+}
+
 static int poll_cmd(void) {
     int r = C_NONE;
     r = fm_bridge_pump();
@@ -2243,6 +2289,7 @@ static int play(const char *path) {
     if (!d) {
         L("cannot open %s", path);
         g_decode_errors++;
+        if (g_cur >= 0 && g_cur < g_nt) g_track_failed[g_cur] = 1;
         usleep(500000);
         int pending = poll_cmd();
         return pending ? pending : C_NEXT;
@@ -2272,7 +2319,14 @@ static int play(const char *path) {
     static int16_t out[PKT * 2];
     static float outf[PKT * 2];
     rs_t rs;
-    if (rs_open(&rs, rate, CHUNK)) { L("cannot play %u Hz", rate); vr_close(d); return C_NONE; }
+    if (rs_open(&rs, rate, CHUNK)) {
+        L("cannot play %u Hz", rate);
+        g_decode_errors++;
+        if (g_cur >= 0 && g_cur < g_nt) g_track_failed[g_cur] = 1;
+        vr_close(d);
+        return C_NEXT;
+    }
+    if (g_cur >= 0 && g_cur < g_nt) g_track_failed[g_cur] = 0;
     int k = 0, end = 0, cmd = C_NONE;
     while (!end) {
         long got = vr_read(d, in, CHUNK);
@@ -2311,11 +2365,18 @@ static int play(const char *path) {
         }
         pkt(2, out, k * 4);
     }
-done:
-    ov_set_now_playing_time(0, 0);
-    rs_close(&rs);
-    vr_close(d);
-    return cmd;
+done: {
+        const int failed = cmd == C_NONE && decoded_frames == 0;
+        if (failed) {
+            L("no decoded audio from %s", path);
+            g_decode_errors++;
+            if (g_cur >= 0 && g_cur < g_nt) g_track_failed[g_cur] = 1;
+        }
+        ov_set_now_playing_time(0, 0);
+        rs_close(&rs);
+        vr_close(d);
+        return cmd ? cmd : failed ? C_NEXT : C_NONE;
+}
 }
 
 static int play_stream(const char *url) {
@@ -2325,10 +2386,12 @@ static int play_stream(const char *url) {
     if (!s) {
         L("cannot open stream %s", url);
         g_stream_errors++;
+        if (g_cur >= 0 && g_cur < g_nt) g_track_failed[g_cur] = 1;
         usleep(500000);
         int pending = poll_cmd();
-        return pending ? pending : C_NEXT;
+        return pending ? pending : C_STREAM_FAILED;
     }
+    if (g_cur >= 0 && g_cur < g_nt) g_track_failed[g_cur] = 0;
     g_tracks_played++;
     ov_set_now_playing_time(0, 0);
     if (!g_title[0])
@@ -2341,12 +2404,21 @@ static int play_stream(const char *url) {
     static int16_t out[PKT * 2];
     static float outf[PKT * 2];
     rs_t rs;
-    if (rs_open(&rs, rate, CHUNK)) { L("cannot resample %u Hz stream", rate); vr_stream_close(s); return C_NONE; }
+    if (rs_open(&rs, rate, CHUNK)) {
+        L("cannot resample %u Hz stream", rate);
+        g_stream_errors++;
+        if (g_cur >= 0 && g_cur < g_nt) g_track_failed[g_cur] = 1;
+        vr_stream_close(s);
+        int pending = poll_cmd();
+        return pending ? pending : C_STREAM_FAILED;
+    }
     int k = 0, cmd = C_NONE;
     int title_cnt = 0;
+    int received_audio = 0;
     for (;;) {
         long got = vr_stream_read(s, in, CHUNK);
         if (got <= 0) break;
+        received_audio = 1;
         rs_push(&rs, in, got, ch);
         for (int n; (n = rs_pull(&rs, outf + 2 * k, PKT - k)) > 0;) {
             if ((k += n) == PKT) {
@@ -2361,7 +2433,8 @@ static int play_stream(const char *url) {
         }
         if (++title_cnt >= 50) {
             title_cnt = 0;
-            const char *t = vr_stream_title(s);
+            char t[256];
+            vr_stream_copy_title(s, t, sizeof t);
             if (strcmp(g_title, t)) {
                 snprintf(g_title, sizeof g_title, "%s", t);
                 if (!g_paused)
@@ -2377,11 +2450,22 @@ static int play_stream(const char *url) {
         }
         pkt(2, out, k * 4);
     }
-done:
-    L("stream ended (%s)", vr_stream_alive(s) ? "command" : "disconnected");
-    rs_close(&rs);
-    vr_stream_close(s);
-    return cmd;
+done: {
+        const int alive = vr_stream_alive(s);
+        /* A radio stream is expected to stay live. EOF or a stalled read with
+         * no command means this configured source failed, even if it emitted
+         * some audio before stopping. */
+        const int failed = cmd == C_NONE;
+        L("stream ended (%s)", alive ? (received_audio ? "complete" : "no audio") : "disconnected");
+        if (failed) {
+            g_stream_errors++;
+            if (g_cur >= 0 && g_cur < g_nt) g_track_failed[g_cur] = 1;
+        }
+        rs_close(&rs);
+        vr_stream_close(s);
+        if (failed && !cmd) cmd = poll_cmd();
+        return cmd ? cmd : failed ? C_STREAM_FAILED : C_NONE;
+}
 }
 
 static uint32_t g_spotify_audio_revision;
@@ -2472,7 +2556,7 @@ static int play_spotify(const char *uri) {
 
         const size_t frames = spotify_provider_read_pcm(in, CHUNK);
         if (!frames) {
-            usleep(5000);
+            usleep(10000);
             continue;
         }
         static int first_sink_block;
@@ -2716,6 +2800,10 @@ int main(void) {
                 }
                 continue;
             }
+            if (fallback_to_spotify_if_needed()) {
+                i = 0;
+                continue;
+            }
             g_title[0] = 0;
             g_auto_pause = 1;
             apply_pause();
@@ -2754,6 +2842,11 @@ int main(void) {
             fm_apply_reload_request();
             i = 0;
             pkt(8, NULL, 0);
+            continue;
+        }
+        if (c == C_STREAM_FAILED) c = C_NEXT;
+        if (fallback_to_spotify_if_needed()) {
+            i = 0;
             continue;
         }
         if (c == C_NEXT || c == C_PREV) pkt(8, NULL, 0);
