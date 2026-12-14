@@ -17,6 +17,36 @@ _start:
     mov %rax, %r12
     movb $0x5a, (%r12)
 
+    /* Guest advice numbers must stay Linux values on a FreeBSD host. */
+    mov $28, %eax
+    mov %r12, %rdi
+    mov $4096, %esi
+    mov $8, %edx             /* MADV_FREE */
+    syscall
+    cmp $-4095, %rax
+    jae fail
+    mov $28, %eax
+    mov %r12, %rdi
+    mov $4096, %esi
+    mov $16, %edx            /* MADV_DONTDUMP */
+    syscall
+    cmp $-4095, %rax
+    jae fail
+    mov $28, %eax
+    mov %r12, %rdi
+    mov $4096, %esi
+    mov $17, %edx            /* MADV_DODUMP */
+    syscall
+    cmp $-4095, %rax
+    jae fail
+    mov $28, %eax
+    mov %r12, %rdi
+    mov $4096, %esi
+    mov $18, %edx            /* Unsupported MADV_WIPEONFORK -> EINVAL. */
+    syscall
+    cmp $-22, %rax
+    jne fail
+
     /* Grow, preserving the original byte and zeroing the new page. */
     mov $25, %eax
     mov %r12, %rdi
@@ -75,7 +105,20 @@ _start:
     cmpb $0x5a, (%r13)
     jne fail
 
-    /* write(1, "qemu-linux-user-smoke-ok\n") */
+    /* Exercise FreeBSD host context translation through a guest SIGILL. */
+    mov $13, %eax
+    mov $4, %edi
+    lea sigill_action(%rip), %rsi
+    xor %edx, %edx
+    mov $8, %r10d
+    syscall
+    cmp $-4095, %rax
+    jae fail
+    ud2
+
+sigill_handler:
+    cmp $4, %edi
+    jne fail
     mov $1, %eax
     mov $1, %edi
     lea success(%rip), %rsi
@@ -84,6 +127,11 @@ _start:
     mov $60, %eax
     xor %edi, %edi
     syscall
+
+sigill_restorer:
+    mov $15, %eax
+    syscall
+    ud2
 
 fail:
     mov $60, %eax
@@ -94,3 +142,11 @@ fail:
 success:
     .ascii "qemu-linux-user-smoke-ok\n"
 success_len = . - success
+
+.section .data
+.align 8
+sigill_action:
+    .quad sigill_handler
+    .quad 0x04000000         /* SA_RESTORER */
+    .quad sigill_restorer
+    .quad 0
