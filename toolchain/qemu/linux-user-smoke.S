@@ -113,5 +113,3 @@ fail:
     mov $60, %eax
     mov $1, %edi
     syscall
-
-\n
