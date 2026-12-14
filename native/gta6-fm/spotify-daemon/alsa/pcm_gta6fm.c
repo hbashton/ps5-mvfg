@@ -20,6 +20,8 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "pcm_flush.h"
+
 #define G6SP_HEADER_BYTES 16u
 #define G6SP_FORMAT_BYTES 8u
 #define G6SP_RING_FRAMES 16384u
@@ -212,13 +214,13 @@ static void sleep_ms(long milliseconds)
 static void account_skipped(struct gta6fm_pcm *pcm, uint32_t *read_frame,
 			    uint32_t boundary)
 {
-	const uint32_t skipped = boundary - *read_frame;
-	if (skipped != 0) {
-		*read_frame = boundary;
-		atomic_store_explicit(&pcm->read_frame, boundary,
-				      memory_order_release);
-		signal_writer(pcm);
-	}
+	if (!g6sp_flush_boundary_advances(*read_frame, boundary,
+					 G6SP_RING_FRAMES))
+		return;
+	*read_frame = boundary;
+	atomic_store_explicit(&pcm->read_frame, boundary,
+			      memory_order_release);
+	signal_writer(pcm);
 }
 
 static void *network_worker(void *opaque)

@@ -16,6 +16,8 @@
 #include <sys/time.h>
 #include <unistd.h>
 
+#include "../alsa/pcm_flush.h"
+
 #define PORT 49328u
 #define HEADER_BYTES 16u
 #define MAX_PAYLOAD (4096u * 4u)
@@ -172,6 +174,13 @@ static int make_listener(void)
 
 int main(void)
 {
+	if (!g6sp_flush_boundary_advances(100u, 200u, 16384u) ||
+	    g6sp_flush_boundary_advances(200u, 100u, 16384u) ||
+	    !g6sp_flush_boundary_advances(UINT32_MAX - 64u, 32u, 16384u) ||
+	    g6sp_flush_boundary_advances(100u, 100u + 16385u, 16384u)) {
+		fputs("flush boundary monotonicity check failed\n", stderr);
+		return 1;
+	}
 	struct server_state server = { .listener = make_listener() };
 	(void)pthread_mutex_init(&server.lock, NULL);
 	(void)pthread_cond_init(&server.condition, NULL);
