@@ -29,8 +29,13 @@ GTA6-FM does not include the Soloist binary or the user-specific key.
 
 ## Files on the console
 
-Install the QEMU ELF from the `Build PS5 QEMU Linux-user` artifact and the
-bridge plugin from the integrated build artifact. Prepare this layout:
+Download the `Build PS5 QEMU Linux-user` artifact and the integrated build
+artifact. Copy `qemu-x86_64-ps5.elf` into the directory below. Extract
+`soloist-rootfs.tar.xz` into `rootfs/`; that archive already includes Ubuntu
+Noble amd64 runtime packages, PipeWire, the GTA6-FM ALSA bridge plugin, the
+PipeWire and ALSA configuration, and CA certificates. The build intentionally
+does not include Spotify's Soloist executable or an API key. Add the official
+Soloist Linux x86-64 executable as `rootfs/opt/spotify/soloist`.
 
 ```text
 /data/gta6-fm/spotify/
@@ -54,14 +59,13 @@ bridge plugin from the integrated build artifact. Prepare this layout:
     session/              # Soloist's pairing/session state
 ```
 
-Copy `ps5/pipewire.conf` and `alsa/asound.conf` from the artifact to their
-paths above. The Linux x86-64 rootfs must include its dynamic loader and every
-shared library and PipeWire SPA module required by the chosen Soloist and
-PipeWire builds. In particular, include PipeWire's client library, the
-PulseAudio client library, the C++ runtime, the ALSA SPA module, and their
-dependencies. The launch environment searches the standard `/usr/lib`,
-`/usr/lib64`, and `x86_64-linux-gnu` library directories. This matches the
-dependencies declared by the pinned
+The generated rootfs contains the guest dynamic loader and standard libraries,
+PipeWire client/server libraries, the PulseAudio client library, the C++
+runtime, the ALSA SPA module, and their package dependencies. Its package list
+and `ldd` reports are included in the QEMU artifact for inspection. The launch
+environment searches the standard `/usr/lib`, `/usr/lib64`, and
+`x86_64-linux-gnu` library directories. This matches the dependencies declared
+by the pinned
 [NixOS Soloist package](https://github.com/NixOS/nixpkgs/blob/bb8027958e04b3295f744d1fa82f80c6b90b8699/pkgs/by-name/so/soloist/package.nix),
 which wraps Soloist with both PipeWire and PulseAudio client libraries. Keep
 the rootfs on console storage under the GTA6-FM data directory.

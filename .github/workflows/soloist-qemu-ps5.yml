@@ -26,7 +26,7 @@ jobs:
             -o Dir::Etc::sourceparts="-" \
             -o Dir::Etc::sourcelist="/etc/apt/sources.list.d/ubuntu.sources" \
             update
-          sudo apt-get install -y autoconf automake build-essential cmake git libtool meson ninja-build pkg-config python3 python3-pip unzip
+          sudo apt-get install -y autoconf automake build-essential cmake debootstrap git libasound2-dev libtool meson ninja-build pkg-config python3 python3-pip unzip
           python3 -m pip install --user --break-system-packages --no-deps \
             git+https://github.com/mesonbuild/meson.git@187ef425f96b9ba091edce56e9491373c51b2a34
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
@@ -263,6 +263,13 @@ jobs:
           } > "$RUNNER_TEMP/qemu-ps5-source-manifest.txt"
           sha256sum "$RUNNER_TEMP/qemu-x86_64-ps5.elf" > "$RUNNER_TEMP/qemu-ps5-sha256.txt"
 
+      - name: Build Ubuntu Noble Soloist Linux rootfs
+        run: |
+          set -euo pipefail
+          bash toolchain/qemu/build-soloist-rootfs.sh \
+            "$RUNNER_TEMP/soloist-rootfs" \
+            "$RUNNER_TEMP/soloist-rootfs.tar.xz"
+
       - name: Upload PS5 QEMU Linux-user ELF and build evidence
         uses: actions/upload-artifact@v4
         with:
@@ -275,6 +282,11 @@ jobs:
             ${{ runner.temp }}/qemu-ps5-source-manifest.txt
             ${{ runner.temp }}/qemu-ps5-sha256.txt
             ${{ runner.temp }}/qemu-ps5-build.log
+            ${{ runner.temp }}/soloist-rootfs.tar.xz
+            ${{ runner.temp }}/soloist-rootfs.tar.xz.sha256.txt
+            ${{ runner.temp }}/soloist-rootfs.tar.xz.packages.txt
+            ${{ runner.temp }}/soloist-rootfs.tar.xz.pipewire-ldd.txt
+            ${{ runner.temp }}/soloist-rootfs.tar.xz.alsa-plugin-ldd.txt
             ${{ runner.temp }}/libinotify-kqueue-LICENSE.txt
             native/gta6-fm/spotify-daemon/PS5-RUNTIME.md
             native/gta6-fm/spotify-daemon/ps5/pipewire.conf
