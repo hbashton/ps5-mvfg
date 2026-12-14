@@ -161,6 +161,14 @@ static void expiry_and_disconnect_states_are_explicit() {
     assert(connection_failure_state(true, true) == LinkState::Reauthorize);
 }
 
+static void pcm_readiness_requires_format_samples_and_open_game_gate() {
+    assert(pcm_readiness(false, false, false, false) == PcmReadiness::Disconnected);
+    assert(pcm_readiness(true, false, false, false) == PcmReadiness::AwaitingFormat);
+    assert(pcm_readiness(true, true, false, true) == PcmReadiness::AwaitingSamples);
+    assert(pcm_readiness(true, true, true, false) == PcmReadiness::GateClosed);
+    assert(pcm_readiness(true, true, true, true) == PcmReadiness::Ready);
+}
+
 static void premium_policy_never_selects_free_fallbacks() {
     constexpr std::uint32_t kOgg96 = 0;
     constexpr std::uint32_t kOgg320 = 2;
@@ -262,6 +270,7 @@ int main() {
     connect_queue_rejects_invalid_remote_indexes();
     shuffle_is_a_permutation_and_reshuffles();
     expiry_and_disconnect_states_are_explicit();
+    pcm_readiness_requires_format_samples_and_open_game_gate();
     premium_policy_never_selects_free_fallbacks();
     soloist_wire_handles_fragmented_format_and_pcm();
     soloist_wire_rejects_oversized_or_unframed_audio();

@@ -126,6 +126,22 @@ private:
     bool paused_ = true;
 };
 
+enum class PcmReadiness : std::uint8_t {
+    Disconnected,
+    AwaitingFormat,
+    AwaitingSamples,
+    GateClosed,
+    Ready,
+};
+
+constexpr PcmReadiness pcm_readiness(bool connected, bool formatted,
+                                    bool samples_seen, bool gate_open) noexcept {
+    if (!connected) return PcmReadiness::Disconnected;
+    if (!formatted) return PcmReadiness::AwaitingFormat;
+    if (!samples_seen) return PcmReadiness::AwaitingSamples;
+    return gate_open ? PcmReadiness::Ready : PcmReadiness::GateClosed;
+}
+
 /* Tracks phone pause separately from game policy. Soloist reports state, but
    does not correlate an event to the command that caused it. Keep system
    pause/resume requests in flight until a matching playback state arrives so

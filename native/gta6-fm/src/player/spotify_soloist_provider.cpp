@@ -778,6 +778,36 @@ private:
         copy_text(state_.detail, sizeof(state_.detail), detail ? detail : "");
     }
 
+    void refresh_pcm_status() noexcept {
+        if (!logged_in_.load(std::memory_order_acquire)) return;
+        switch (pcm_readiness(
+            pcm_connected_.load(std::memory_order_acquire),
+            pcm_format_seen_.load(std::memory_order_acquire),
+            pcm_sample_seen_.load(std::memory_order_acquire),
+            audio_allowed())) {
+        case PcmReadiness::Disconnected:
+            set_status(SPOTIFY_STATUS_CONNECTING,
+                       "Spotify paired · waiting for the Soloist PCM bridge");
+            break;
+        case PcmReadiness::AwaitingFormat:
+            set_status(SPOTIFY_STATUS_CONNECTING,
+                       "Spotify PCM link connected · waiting for its audio format");
+            break;
+        case PcmReadiness::AwaitingSamples:
+            set_status(SPOTIFY_STATUS_CONNECTING,
+                       "Spotify PCM format accepted · waiting for audio samples");
+            break;
+        case PcmReadiness::GateClosed:
+            set_status(SPOTIFY_STATUS_CONNECTING,
+                       "Spotify PCM received · playback is paused by its active gate");
+            break;
+        case PcmReadiness::Ready:
+            set_status(SPOTIFY_STATUS_READY,
+                       "Spotify PCM received · playback gate is open");
+            break;
+        }
+    }
+
     void set_track(const std::string &track, const std::string &artist,
                    const std::string &uri, bool explicit_track_event = false) {
         bool changed = false;
@@ -813,7 +843,15 @@ private:
     }
 
     void apply_ring_gate() noexcept {
-        ring_.set_active(audio_allowed());
+        const bool allowed = audio_allowed();
+        ring_.set_active(allowed);
+        const bool previous = last_audio_gate_open_.exchange(
+            allowed, std::memory_order_acq_rel);
+        if (previous != allowed && pcm_sample_seen_.load(std::memory_order_acquire)) {
+            log(allowed ? "Spotify PCM feed gate opened after samples arrived"
+                        : "Spotify PCM feed gate closed after samples arrived");
+            refresh_pcm_status();
+        }
     }
 
     void add_recent(const std::string &uri, const std::string &name) {
@@ -950,14 +988,13 @@ private:
             bool logged_in = false;
             const auto field = message.find("logged_in");
             if (field != message.end() && field->is_boolean()) logged_in = field->get<bool>();
-            logged_in_.store(logged_in, std::memory_order_release);
+            const bool previous = logged_in_.exchange(logged_in, std::memory_order_acq_rel);
+            if (previous != logged_in)
+                log(logged_in ? "Spotify Soloist authorization is active"
+                              : "Spotify Soloist authorization is not active");
             if (logged_in) {
                 authenticated_once_.store(true, std::memory_order_release);
-                set_status(pcm_connected_.load(std::memory_order_acquire)
-                               ? SPOTIFY_STATUS_READY : SPOTIFY_STATUS_CONNECTING,
-                           pcm_connected_.load(std::memory_order_acquire)
-                               ? "Spotify active · use a Premium account"
-                               : "Spotify Soloist paired · waiting for its PCM bridge");
+                refresh_pcm_status();
             } else {
                 ring_.set_active(false);
                 ring_.flush();
@@ -1044,6 +1081,7 @@ private:
         if (!self) return;
         self->ws_alive_.store(false, std::memory_order_release);
         self->logged_in_.store(false, std::memory_order_release);
+        self->last_audio_gate_open_.store(false, std::memory_order_release);
         self->transport_was_allowed_.store(false, std::memory_order_release);
         self->pause_state_.connection_lost();
         self->ring_.set_active(false);
@@ -1100,7 +1138,7 @@ private:
             std::memory_order_acq_rel);
 
         if (!policy_allows) {
-            ring_.set_active(false);
+            apply_ring_gate();
             if (pause_state_.begin_system_pause(remote_playing))
                 (void)send_command(connection, "pause");
             return;
@@ -1112,7 +1150,7 @@ private:
             pause_state_.mark_resume_sent();
             (void)send_command(connection, "play");
         }
-        ring_.set_active(audio_allowed());
+        apply_ring_gate();
     }
 
     void process_command(const Command &command, struct mg_connection *connection) {
@@ -1190,6 +1228,8 @@ private:
                 "127.0.0.1", kSoloistWsPort, 0, error, sizeof(error), "/", nullptr,
                 &Provider::ws_data_handler, &Provider::ws_close_handler, this);
             if (!connection) {
+                if (!ws_failure_logged_.exchange(true, std::memory_order_acq_rel))
+                    log("Spotify Soloist local control WebSocket unavailable; retrying");
                 ws_alive_.store(false, std::memory_order_release);
                 transport_was_allowed_.store(false, std::memory_order_release);
                 logged_in_.store(false, std::memory_order_release);
@@ -1251,9 +1291,11 @@ private:
             }
 
             daemon_launch_requested_.store(false, std::memory_order_release);
+            ws_failure_logged_.store(false, std::memory_order_release);
             awaiting_daemon = false;
             transport_was_allowed_.store(false, std::memory_order_release);
             ws_connection_.store(connection, std::memory_order_release);
+            log("Spotify Soloist local control WebSocket connected");
             set_status(SPOTIFY_STATUS_CONNECTING,
                        "Connected to Spotify Soloist · checking phone pairing");
             (void)send_command(connection, "get_auth_state");
@@ -1312,27 +1354,34 @@ private:
     void set_pcm_connected(bool connected) noexcept {
         const bool old = pcm_connected_.exchange(connected, std::memory_order_acq_rel);
         if (old == connected) return;
+        last_audio_gate_open_.store(false, std::memory_order_release);
         ring_.set_active(false);
         ring_.flush();
         {
             std::lock_guard<std::mutex> guard(state_lock_);
             ++state_.audio_revision;
         }
-        if (connected && logged_in_.load(std::memory_order_acquire))
-            set_status(SPOTIFY_STATUS_READY,
-                       "Spotify active · use a Premium account");
-        else if (!connected && logged_in_.load(std::memory_order_acquire))
-            set_status(SPOTIFY_STATUS_CONNECTING,
-                       "Spotify connected · waiting for Soloist PCM bridge");
+        log(connected ? "Spotify Soloist PCM client connected"
+                      : "Spotify Soloist PCM client disconnected");
+        refresh_pcm_status();
     }
 
     void handle_pcm_event(const SoloistPcmWireParser::Event &event) noexcept {
         using Type = SoloistPcmWireParser::Type;
         switch (event.type) {
         case Type::Format:
-            pcm_format_seen_.store(true, std::memory_order_release);
+            if (!pcm_format_seen_.exchange(true, std::memory_order_acq_rel)) {
+                log("Spotify Soloist PCM format accepted: 44100 Hz stereo S16LE");
+                refresh_pcm_status();
+            }
             break;
         case Type::Pcm:
+            if (!pcm_sample_seen_.exchange(true, std::memory_order_acq_rel)) {
+                log(audio_allowed()
+                    ? "Spotify Soloist first PCM samples received with GTA6-FM gate open"
+                    : "Spotify Soloist first PCM samples received with GTA6-FM gate closed");
+                refresh_pcm_status();
+            }
             if (pcm_format_seen_.load(std::memory_order_acquire) &&
                 audio_allowed() && event.payload_bytes % 4 == 0) {
                 if (!ring_.push(event.payload, event.payload_bytes / 4)) {
@@ -1345,7 +1394,7 @@ private:
             break;
         case Type::Pause:
             pcm_paused_.store(true, std::memory_order_release);
-            ring_.set_active(false);
+            apply_ring_gate();
             ring_.flush();
             break;
         case Type::Resume:
@@ -1365,6 +1414,7 @@ private:
     void pcm_loop() noexcept {
         int listener = ::socket(AF_INET, SOCK_STREAM, 0);
         if (listener < 0) {
+            log("Could not open the local Spotify PCM bridge socket");
             set_status(SPOTIFY_STATUS_ERROR, "Could not open the local Spotify PCM bridge");
             return;
         }
@@ -1380,9 +1430,11 @@ private:
         if (bind(listener, reinterpret_cast<sockaddr *>(&address), sizeof(address)) != 0 ||
             listen(listener, 1) != 0) {
             close(listener);
+            log("Could not bind the local Spotify PCM bridge port 49328");
             set_status(SPOTIFY_STATUS_ERROR, "Local Spotify PCM bridge port is unavailable");
             return;
         }
+        log("Spotify PCM bridge listening on localhost:49328");
 
         while (running_.load(std::memory_order_acquire)) {
             pollfd server{};
@@ -1403,6 +1455,8 @@ private:
 
             SoloistPcmWireParser parser;
             pcm_format_seen_.store(false, std::memory_order_release);
+            pcm_sample_seen_.store(false, std::memory_order_release);
+            last_audio_gate_open_.store(false, std::memory_order_release);
             set_pcm_connected(true);
             while (running_.load(std::memory_order_acquire)) {
                 pollfd stream{};
@@ -1432,8 +1486,11 @@ private:
                     break;
                 }
             }
+            if (!pcm_sample_seen_.load(std::memory_order_acquire))
+                log("Spotify Soloist PCM client closed before sending audio samples");
             close(client);
             pcm_format_seen_.store(false, std::memory_order_release);
+            pcm_sample_seen_.store(false, std::memory_order_release);
             pcm_paused_.store(true, std::memory_order_release);
             ring_.set_active(false);
             ring_.flush();
@@ -1457,9 +1514,12 @@ private:
     std::atomic<bool> logged_in_{false};
     std::atomic<bool> authenticated_once_{false};
     std::atomic<bool> ws_alive_{false};
+    std::atomic<bool> ws_failure_logged_{false};
     std::atomic<bool> pcm_connected_{false};
     std::atomic<bool> pcm_format_seen_{false};
+    std::atomic<bool> pcm_sample_seen_{false};
     std::atomic<bool> pcm_paused_{true};
+    std::atomic<bool> last_audio_gate_open_{false};
     std::atomic<bool> overrun_reported_{false};
     std::atomic<bool> transport_was_allowed_{false};
     std::atomic<bool> daemon_launch_requested_{false};
