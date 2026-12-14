@@ -222,6 +222,16 @@ replace_once(
 replace_once(
     source_dir,
     "linux-user/syscall.c",
+    "#include <linux/icmp.h>",
+    """#ifdef CONFIG_FREEBSD
+/* Use the FreeBSD netinet definitions; Linux UAPI in6.h redeclares them. */
+#define _UAPI_LINUX_IN6_H
+#endif
+#include <linux/icmp.h>""",
+)
+replace_once(
+    source_dir,
+    "linux-user/syscall.c",
     "#include <sys/timex.h>",
     "#ifndef CONFIG_FREEBSD\n#include <sys/timex.h>\n#endif",
 )
@@ -690,6 +700,13 @@ replace_once(
     """config_host_data.set('CONFIG_RTNETLINK',
                      host_machine.system() != 'freebsd' and
                      cc.has_header_symbol('linux/rtnetlink.h', 'IFLA_PROTO_DOWN'))""",
+)
+replace_once(
+    source_dir,
+    "meson.build",
+    "config_host_data.set('CONFIG_SENDFILE', cc.has_function('sendfile'))",
+    "config_host_data.set('CONFIG_SENDFILE',\n"
+    "                     host_machine.system() != 'freebsd' and cc.has_function('sendfile'))",
 )
 replace_once(
     source_dir,
