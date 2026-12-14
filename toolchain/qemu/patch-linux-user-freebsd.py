@@ -123,6 +123,28 @@ if len(sys.argv) != 2:
 source_dir = Path(sys.argv[1])
 replace_once(
     source_dir,
+    "meson.build",
+    """rt = not_found
+if host_os != 'windows'
+  have_shm_open = cc.has_function('shm_open')
+  if not have_shm_open
+    rt = cc.find_library('rt', required: true)
+  endif
+endif""",
+    """rt = not_found
+if host_os != 'windows'
+  have_shm_open = cc.has_function('shm_open')
+  if not have_shm_open
+    rt = cc.find_library('rt', required: true)
+  endif
+  if host_os == 'freebsd' and not cc.has_function('timer_create')
+    # FreeBSD exposes POSIX timer wrappers from librt, separately from libc.
+    rt = cc.find_library('rt', required: true)
+  endif
+endif""",
+)
+replace_once(
+    source_dir,
     "linux-user/uname.c",
     "#ifdef _GNU_SOURCE\n  COPY_UTSNAME_FIELD(buf->domainname, uts_buf.domainname);\n#endif",
     """#ifdef _GNU_SOURCE
@@ -167,6 +189,15 @@ replace_once(
     """#include "uname.h"
 #ifdef CONFIG_FREEBSD
 /* FreeBSD does not expose Linux-only helpers used by unrelated guest syscalls. */
+static int qemu_freebsd_unsupported_linux_syscall(void)
+{
+    errno = ENOSYS;
+    return -1;
+}
+#define vhangup(...) qemu_freebsd_unsupported_linux_syscall()
+#define splice(...) qemu_freebsd_unsupported_linux_syscall()
+#define tee(...) qemu_freebsd_unsupported_linux_syscall()
+#define vmsplice(...) qemu_freebsd_unsupported_linux_syscall()
 static int qemu_freebsd_umount2(const char *path, int flags)
 {
     (void)path;

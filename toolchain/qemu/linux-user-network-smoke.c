@@ -4,18 +4,50 @@
 #include <errno.h>
 #include <pthread.h>
 #include <poll.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/epoll.h>
+#include <sys/inotify.h>
 #include <sys/socket.h>
+#include <sys/syscall.h>
 #include <sys/utsname.h>
+#include <time.h>
 #include <unistd.h>
 
 static int listener_fd = -1;
 static const char request_text[] = "connect-smoke";
 static const char response_text[] = "ok";
+
+static int expect_enosys(long syscall_number)
+{
+	errno = 0;
+	return syscall(syscall_number) == -1 && errno == ENOSYS;
+}
+
+static int check_guest_compat(void)
+{
+	int inotify_fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+	if (inotify_fd < 0)
+		return -1;
+	close(inotify_fd);
+
+	struct sigevent notification;
+	memset(&notification, 0, sizeof(notification));
+	notification.sigev_notify = SIGEV_NONE;
+	timer_t timer;
+	if (timer_create(CLOCK_MONOTONIC, &notification, &timer) != 0)
+		return -1;
+	if (timer_delete(timer) != 0)
+		return -1;
+
+	if (!expect_enosys(SYS_vhangup) || !expect_enosys(SYS_splice) ||
+	    !expect_enosys(SYS_tee) || !expect_enosys(SYS_vmsplice))
+		return -1;
+	return 0;
+}
 
 static int write_exact(int fd, const void *buffer, size_t length)
 {
@@ -86,6 +118,8 @@ int main(void)
 	struct utsname guest_name;
 	if (uname(&guest_name) != 0 || guest_name.domainname[0] != '\0' ||
 	    memchr(guest_name.domainname, '\0', sizeof(guest_name.domainname)) == NULL)
+		goto done;
+	if (check_guest_compat() != 0)
 		goto done;
 	memset(&address, 0, sizeof(address));
 	address.sin_family = AF_INET;

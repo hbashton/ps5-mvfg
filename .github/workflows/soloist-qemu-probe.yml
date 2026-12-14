@@ -53,6 +53,27 @@ jobs:
           grep -F 'Class:                             ELF64' "$RUNNER_TEMP/ps5-elf-header.txt"
           grep -F 'Machine:                           Advanced Micro Devices X86-64' "$RUNNER_TEMP/ps5-elf-header.txt"
 
+      - name: Check PS5 POSIX timer link support
+        run: |
+          set -eu
+          sdk="$RUNNER_TEMP/ps5-sdk/ps5-payload-sdk"
+          cat > "$RUNNER_TEMP/ps5-timer-probe.c" <<'EOF'
+          #include <signal.h>
+          #include <time.h>
+          int main(void) {
+              struct sigevent event = { .sigev_notify = SIGEV_NONE };
+              timer_t timer;
+              if (timer_create(CLOCK_MONOTONIC, &event, &timer) != 0) return 1;
+              return timer_delete(timer);
+          }
+          EOF
+          if "$sdk/bin/prospero-clang" -pthread -Wall -Wextra -Werror \
+            "$RUNNER_TEMP/ps5-timer-probe.c" -o "$RUNNER_TEMP/ps5-timer-probe.elf"; then
+            echo 'POSIX_TIMERS=linked' | tee "$RUNNER_TEMP/ps5-timer-probe.txt"
+          else
+            echo 'POSIX_TIMERS=unavailable' | tee "$RUNNER_TEMP/ps5-timer-probe.txt"
+          fi
+
       - name: Upload PS5 SDK compiler probe
         uses: actions/upload-artifact@v4
         with:
@@ -62,6 +83,7 @@ jobs:
             ${{ runner.temp }}/ps5-elf-probe.elf
             ${{ runner.temp }}/ps5-compiler-predefines.txt
             ${{ runner.temp }}/ps5-elf-header.txt
+            ${{ runner.temp }}/ps5-timer-probe.txt
 
   qemu-linux-user-freebsd:
     runs-on: ubuntu-24.04
@@ -75,7 +97,7 @@ jobs:
           mkdir -p compat-out
           as --64 -o compat-out/linux-user-smoke.o toolchain/qemu/linux-user-smoke.S
           ld -m elf_x86_64 -static -e _start -o compat-out/linux-user-smoke compat-out/linux-user-smoke.o
-          gcc -O2 -static -pthread -Wall -Wextra -Werror \
+          gcc -O2 -static -pthread -lrt -Wall -Wextra -Werror \
             -o compat-out/linux-user-network-smoke \
             toolchain/qemu/linux-user-network-smoke.c
           file compat-out/linux-user-smoke
@@ -96,11 +118,12 @@ jobs:
           mem: 8192
           cpu: 4
           prepare: |
-            pkg install -y bash cmake git gmake libinotify meson ninja pkgconf glib python3
+            pkg install -y autoconf automake bash cmake git gmake libtool meson ninja pkgconf glib python3
           run: |
             set -eu
             repo="$PWD"
             epoll_src="$(mktemp -d /tmp/epoll-shim.XXXXXX)"
+            inotify_src="$(mktemp -d /tmp/libinotify-kqueue.XXXXXX)"
             qemu_src="$(mktemp -d /tmp/qemu-linux-user.XXXXXX)"
             git clone --filter=blob:none https://github.com/jiixyj/epoll-shim.git "$epoll_src"
             git -C "$epoll_src" checkout 18159584bb3d17e601b9315a7398ace018251bdc
@@ -108,6 +131,15 @@ jobs:
               -DCMAKE_INSTALL_PREFIX=/usr/local \
               -DBUILD_TESTING=OFF
             cmake --build "$epoll_src/build" --target install
+            git clone --filter=blob:none https://github.com/libinotify-kqueue/libinotify-kqueue.git "$inotify_src"
+            git -C "$inotify_src" checkout 0de168e0a9363f6f261e59f93b9f976b57d4fab6
+            cd "$inotify_src"
+            ./autogen.sh
+            ./configure --prefix=/usr/local --libdir=/usr/local/lib
+            gmake -j2
+            gmake install
+            test -f /usr/local/include/sys/inotify.h
+            test -f /usr/local/lib/libinotify.so
             git clone --filter=blob:none https://github.com/qemu/qemu.git "$qemu_src"
             git -C "$qemu_src" checkout 20c0565dea3cafee2ac9f1e9e28b4ee2b1df7746
             python3 "$repo/toolchain/qemu/patch-linux-user-freebsd.py" "$qemu_src"
@@ -133,6 +165,11 @@ jobs:
             test "$network_output" = "qemu-linux-user-network-smoke-ok"
             mkdir -p "$repo/compat-out"
             cp qemu-x86_64 "$repo/compat-out/qemu-x86_64-freebsd"
+            {
+              echo "QEMU https://github.com/qemu/qemu.git $(git -C "$qemu_src" rev-parse HEAD)"
+              echo "epoll-shim https://github.com/jiixyj/epoll-shim.git $(git -C "$epoll_src" rev-parse HEAD)"
+              echo "libinotify-kqueue https://github.com/libinotify-kqueue/libinotify-kqueue.git $(git -C "$inotify_src" rev-parse HEAD)"
+            } > "$repo/compat-out/SOURCE_MANIFEST.txt"
 
       - name: Upload FreeBSD portability build
         uses: actions/upload-artifact@v4
