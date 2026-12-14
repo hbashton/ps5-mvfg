@@ -53,6 +53,7 @@ struct gta6fm_pcm {
 	atomic_uint flush_boundary;
 	atomic_uint flush_epoch;
 	atomic_uint_fast64_t completed_frames;
+	atomic_uint_fast64_t pointer_base;
 };
 
 static void store_le16(uint8_t *dst, uint16_t value)
@@ -213,8 +214,6 @@ static void account_skipped(struct gta6fm_pcm *pcm, uint32_t *read_frame,
 {
 	const uint32_t skipped = boundary - *read_frame;
 	if (skipped != 0) {
-		atomic_fetch_add_explicit(&pcm->completed_frames, skipped,
-					  memory_order_relaxed);
 		*read_frame = boundary;
 		atomic_store_explicit(&pcm->read_frame, boundary,
 				      memory_order_release);
@@ -369,7 +368,9 @@ static snd_pcm_sframes_t pcm_pointer(snd_pcm_ioplug_t *io)
 		return 0;
 	const uint64_t completed = atomic_load_explicit(
 		&pcm->completed_frames, memory_order_acquire);
-	return (snd_pcm_sframes_t)(completed % io->buffer_size);
+	const uint64_t base = atomic_load_explicit(&pcm->pointer_base,
+						 memory_order_acquire);
+	return (snd_pcm_sframes_t)((completed - base) % io->buffer_size);
 }
 
 static snd_pcm_sframes_t pcm_transfer(snd_pcm_ioplug_t *io,
@@ -431,6 +432,10 @@ static int pcm_prepare(snd_pcm_ioplug_t *io)
 	if (!pcm)
 		return -EINVAL;
 	atomic_store_explicit(&pcm->paused, true, memory_order_release);
+	atomic_store_explicit(&pcm->pointer_base,
+			     atomic_load_explicit(&pcm->completed_frames,
+					  memory_order_acquire),
+			     memory_order_release);
 	request_flush(pcm);
 	return 0;
 }
@@ -587,6 +592,7 @@ SND_PCM_PLUGIN_DEFINE_FUNC(gta6fm)
 	atomic_init(&pcm->flush_boundary, 0);
 	atomic_init(&pcm->flush_epoch, 0);
 	atomic_init(&pcm->completed_frames, 0);
+	atomic_init(&pcm->pointer_base, 0);
 	pcm->io.version = SND_PCM_IOPLUG_VERSION;
 	pcm->io.name = "GTA6-FM Soloist PCM bridge";
 	pcm->io.flags = SND_PCM_IOPLUG_FLAG_MONOTONIC;

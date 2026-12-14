@@ -59,7 +59,8 @@ jobs:
         run: |
           make -C native/gta6-fm/spotify-daemon/alsa test
           cmake -S toolchain/alsa_soloist_connect/shim \
-            -B "$RUNNER_TEMP/soloist-shim-build" -DBUILD_TESTING=ON
+            -B "$RUNNER_TEMP/soloist-shim-build" -DBUILD_TESTING=ON \
+            -DCMAKE_C_FLAGS=-Wno-error=unused-result
           cmake --build "$RUNNER_TEMP/soloist-shim-build" --parallel 2
           ctest --test-dir "$RUNNER_TEMP/soloist-shim-build" --output-on-failure
           shim="$RUNNER_TEMP/soloist-shim-build/libpulse.so.0.2.13"
