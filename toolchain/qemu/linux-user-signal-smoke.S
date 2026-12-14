@@ -16,11 +16,6 @@ _start:
 resume_after_signal:
     cmpb $4, handler_seen(%rip)
     jne fail
-    mov $1, %eax
-    mov $1, %edi
-    lea success(%rip), %rsi
-    mov $success_len, %edx
-    syscall
     mov $60, %eax
     xor %edi, %edi
     syscall
@@ -38,11 +33,6 @@ fail:
     mov $60, %eax
     mov $1, %edi
     syscall
-
-.section .rodata
-success:
-    .ascii "qemu-linux-user-signal-smoke-ok\n"
-success_len = . - success
 
 .section .data
 .align 8

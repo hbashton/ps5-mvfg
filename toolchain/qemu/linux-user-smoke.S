@@ -105,11 +105,6 @@ _start:
     cmpb $0x5a, (%r13)
     jne fail
 
-    mov $1, %eax
-    mov $1, %edi
-    lea success(%rip), %rsi
-    mov $success_len, %edx
-    syscall
     mov $60, %eax
     xor %edi, %edi
     syscall
@@ -119,7 +114,4 @@ fail:
     mov $1, %edi
     syscall
 
-.section .rodata
-success:
-    .ascii "qemu-linux-user-memory-smoke-ok\n"
-success_len = . - success
+\n
