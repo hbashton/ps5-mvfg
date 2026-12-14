@@ -420,18 +420,467 @@ _syscall3(int, sys_getdents64, unsigned int, fd, struct linux_dirent64 *, dirp, 
 #endif"""
     getdents_freebsd = r'''#ifdef CONFIG_FREEBSD
 #include <dirent.h>
+
+/* FreeBSD rejects getdirentries buffers smaller than a filesystem block.
+ * Linux getdents callers can pass a buffer that holds just one dirent, so
+ * retain unread host records and drain them on the next call. Fixed limits
+ * bound memory use and prevent allocation failure after the host advances.
+ */
+#define QEMU_FREEBSD_DIRENT_CACHE_SLOTS 8
+#define QEMU_FREEBSD_DIRENT_CACHE_ALIASES 128
+#define QEMU_FREEBSD_DIRENT_NATIVE_MAX (64 * 1024)
+struct qemu_freebsd_dir_cache_alias {
+    pid_t pid;
+    int fd;
+};
+struct qemu_freebsd_dir_cache {
+    bool active;
+    struct qemu_freebsd_dir_cache_alias aliases[QEMU_FREEBSD_DIRENT_CACHE_ALIASES];
+    size_t length;
+    size_t offset;
+    long base_offset;
+    unsigned char entries[QEMU_FREEBSD_DIRENT_NATIVE_MAX];
+};
+struct qemu_freebsd_dir_cache_state {
+    pthread_mutex_t mutex;
+    pthread_cond_t fork_cond;
+    bool fork_in_progress;
+    uint64_t fork_generation;
+    uint64_t fork_ack_generation;
+    pid_t fork_parent_pid;
+    struct qemu_freebsd_dir_cache caches[QEMU_FREEBSD_DIRENT_CACHE_SLOTS];
+};
+static struct qemu_freebsd_dir_cache_state qemu_freebsd_dir_cache_fallback = {
+    .mutex = PTHREAD_MUTEX_INITIALIZER,
+};
+static struct qemu_freebsd_dir_cache_state *qemu_freebsd_dir_cache_state =
+    &qemu_freebsd_dir_cache_fallback;
+#define qemu_freebsd_dir_caches qemu_freebsd_dir_cache_state->caches
+#define qemu_freebsd_dir_cache_mutex qemu_freebsd_dir_cache_state->mutex
+static uint64_t qemu_freebsd_dir_cache_fork_generation;
+static pid_t qemu_freebsd_dir_cache_fork_parent_pid;
+
+static void qemu_freebsd_dir_cache_clear_locked(size_t slot);
+static bool qemu_freebsd_dir_cache_lock(void);
+static bool qemu_freebsd_dir_cache_shared;
+void qemu_freebsd_dir_cache_fork_start(void);
+void qemu_freebsd_dir_cache_fork_end(pid_t pid);
+
+/* Forked guest processes must share unread host dirents and serialize updates.
+ * Create the shared state before QEMU starts guest code. The adapter refuses
+ * directory reads if this process-shared state cannot be initialized: a
+ * process-private cache would be copied by fork and could return stale entries.
+ */
+static void __attribute__((constructor)) qemu_freebsd_dir_cache_init(void)
+{
+    struct qemu_freebsd_dir_cache_state *shared;
+    pthread_mutexattr_t attr;
+    pthread_condattr_t cond_attr;
+    void *mapping;
+    int error;
+
+    mapping = mmap(NULL, sizeof(*shared), PROT_READ | PROT_WRITE,
+                   MAP_SHARED | MAP_ANON, -1, 0);
+    if (mapping == MAP_FAILED) {
+        return;
+    }
+    shared = (struct qemu_freebsd_dir_cache_state *)mapping;
+    memset(shared, 0, sizeof(*shared));
+    error = pthread_mutexattr_init(&attr);
+    if (error != 0) {
+        munmap(mapping, sizeof(*shared));
+        return;
+    }
+    error = pthread_mutexattr_setpshared(&attr, PTHREAD_PROCESS_SHARED);
+    if (error == 0) {
+        error = pthread_mutexattr_setrobust(&attr, PTHREAD_MUTEX_ROBUST);
+    }
+    if (error == 0) {
+        error = pthread_mutex_init(&shared->mutex, &attr);
+    }
+    if (error != 0) {
+        pthread_mutexattr_destroy(&attr);
+        munmap(mapping, sizeof(*shared));
+        return;
+    }
+    pthread_mutexattr_destroy(&attr);
+    error = pthread_condattr_init(&cond_attr);
+    if (error != 0) {
+        pthread_mutex_destroy(&shared->mutex);
+        munmap(mapping, sizeof(*shared));
+        return;
+    }
+    error = pthread_condattr_setclock(&cond_attr, CLOCK_MONOTONIC);
+    if (error == 0) {
+        error = pthread_condattr_setpshared(&cond_attr, PTHREAD_PROCESS_SHARED);
+    }
+    if (error == 0) {
+        error = pthread_cond_init(&shared->fork_cond, &cond_attr);
+    }
+    if (error != 0) {
+        pthread_condattr_destroy(&cond_attr);
+        pthread_mutex_destroy(&shared->mutex);
+        munmap(mapping, sizeof(*shared));
+        return;
+    }
+    pthread_condattr_destroy(&cond_attr);
+    qemu_freebsd_dir_cache_state = shared;
+    qemu_freebsd_dir_cache_shared = true;
+}
+
+static bool qemu_freebsd_dir_cache_lock(void)
+{
+    int error = pthread_mutex_lock(&qemu_freebsd_dir_cache_mutex);
+
+    if (error == EOWNERDEAD) {
+        size_t i;
+        for (i = 0; i < QEMU_FREEBSD_DIRENT_CACHE_SLOTS; i++) {
+            qemu_freebsd_dir_cache_clear_locked(i);
+        }
+        error = pthread_mutex_consistent(&qemu_freebsd_dir_cache_mutex);
+        if (error != 0) {
+            pthread_mutex_unlock(&qemu_freebsd_dir_cache_mutex);
+            return false;
+        }
+        qemu_freebsd_dir_cache_state->fork_in_progress = false;
+        qemu_freebsd_dir_cache_state->fork_ack_generation = 0;
+        pthread_cond_broadcast(&qemu_freebsd_dir_cache_state->fork_cond);
+        return true;
+    }
+    return error == 0;
+}
+
+static int qemu_freebsd_dir_cache_find_locked(int fd)
+{
+    size_t i, j;
+    pid_t pid = getpid();
+    for (i = 0; i < QEMU_FREEBSD_DIRENT_CACHE_SLOTS; i++) {
+        if (!qemu_freebsd_dir_caches[i].active) {
+            continue;
+        }
+        for (j = 0; j < QEMU_FREEBSD_DIRENT_CACHE_ALIASES; j++) {
+            if (qemu_freebsd_dir_caches[i].aliases[j].pid == pid &&
+                qemu_freebsd_dir_caches[i].aliases[j].fd == fd) {
+                return (int)i;
+            }
+        }
+    }
+    return -1;
+}
+
+static void qemu_freebsd_dir_cache_clear_locked(size_t slot)
+{
+    size_t j;
+    qemu_freebsd_dir_caches[slot].active = false;
+    qemu_freebsd_dir_caches[slot].length = 0;
+    qemu_freebsd_dir_caches[slot].offset = 0;
+    for (j = 0; j < QEMU_FREEBSD_DIRENT_CACHE_ALIASES; j++) {
+        qemu_freebsd_dir_caches[slot].aliases[j].pid = 0;
+        qemu_freebsd_dir_caches[slot].aliases[j].fd = -1;
+    }
+}
+
+static void qemu_freebsd_dir_cache_detach_locked(int fd)
+{
+    size_t i, j;
+    pid_t pid = getpid();
+    for (i = 0; i < QEMU_FREEBSD_DIRENT_CACHE_SLOTS; i++) {
+        bool any = false;
+        if (!qemu_freebsd_dir_caches[i].active) {
+            continue;
+        }
+        for (j = 0; j < QEMU_FREEBSD_DIRENT_CACHE_ALIASES; j++) {
+            if (qemu_freebsd_dir_caches[i].aliases[j].pid == pid &&
+                qemu_freebsd_dir_caches[i].aliases[j].fd == fd) {
+                qemu_freebsd_dir_caches[i].aliases[j].pid = 0;
+                qemu_freebsd_dir_caches[i].aliases[j].fd = -1;
+            }
+            any |= qemu_freebsd_dir_caches[i].aliases[j].fd >= 0;
+        }
+        if (!any) {
+            qemu_freebsd_dir_cache_clear_locked(i);
+        }
+    }
+}
+
+static void qemu_freebsd_dir_cache_invalidate_locked(int fd)
+{
+    int slot = qemu_freebsd_dir_cache_find_locked(fd);
+    if (slot >= 0) {
+        qemu_freebsd_dir_cache_clear_locked((size_t)slot);
+    }
+}
+
+static bool qemu_freebsd_dir_cache_dup_locked(int oldfd, int newfd)
+{
+    int slot;
+    size_t j;
+    pid_t pid = getpid();
+    if (oldfd == newfd) {
+        return true;
+    }
+    qemu_freebsd_dir_cache_detach_locked(newfd);
+    slot = qemu_freebsd_dir_cache_find_locked(oldfd);
+    if (slot < 0) {
+        return true;
+    }
+    for (j = 0; j < QEMU_FREEBSD_DIRENT_CACHE_ALIASES; j++) {
+        if (qemu_freebsd_dir_caches[slot].aliases[j].fd < 0) {
+            qemu_freebsd_dir_caches[slot].aliases[j].pid = pid;
+            qemu_freebsd_dir_caches[slot].aliases[j].fd = newfd;
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool qemu_freebsd_dir_cache_can_dup_locked(int oldfd, int newfd)
+{
+    int slot;
+    size_t j;
+    pid_t pid = getpid();
+
+    if (oldfd == newfd) {
+        return true;
+    }
+    slot = qemu_freebsd_dir_cache_find_locked(oldfd);
+    if (slot < 0) {
+        return true;
+    }
+    for (j = 0; j < QEMU_FREEBSD_DIRENT_CACHE_ALIASES; j++) {
+        const struct qemu_freebsd_dir_cache_alias *alias =
+            &qemu_freebsd_dir_caches[slot].aliases[j];
+
+        if (alias->fd < 0 || (alias->pid == pid && alias->fd == newfd)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void qemu_freebsd_dir_cache_fork_start(void)
+{
+    struct timespec deadline;
+    int error;
+
+    qemu_freebsd_dir_cache_fork_generation = 0;
+    qemu_freebsd_dir_cache_fork_parent_pid = 0;
+    if (!qemu_freebsd_dir_cache_shared) {
+        return;
+    }
+    if (!qemu_freebsd_dir_cache_lock()) {
+        return;
+    }
+    if (clock_gettime(CLOCK_MONOTONIC, &deadline) != 0) {
+        pthread_mutex_unlock(&qemu_freebsd_dir_cache_mutex);
+        return;
+    }
+    deadline.tv_sec += 2;
+    while (qemu_freebsd_dir_cache_state->fork_in_progress) {
+        error = pthread_cond_timedwait(
+            &qemu_freebsd_dir_cache_state->fork_cond,
+            &qemu_freebsd_dir_cache_mutex, &deadline);
+        if (error == EOWNERDEAD) {
+            size_t i;
+            for (i = 0; i < QEMU_FREEBSD_DIRENT_CACHE_SLOTS; i++) {
+                qemu_freebsd_dir_cache_clear_locked(i);
+            }
+            error = pthread_mutex_consistent(&qemu_freebsd_dir_cache_mutex);
+            if (error != 0) {
+                pthread_mutex_unlock(&qemu_freebsd_dir_cache_mutex);
+                return;
+            }
+            qemu_freebsd_dir_cache_state->fork_in_progress = false;
+            pthread_cond_broadcast(&qemu_freebsd_dir_cache_state->fork_cond);
+            break;
+        }
+        if (error == ETIMEDOUT) {
+            size_t i;
+            for (i = 0; i < QEMU_FREEBSD_DIRENT_CACHE_SLOTS; i++) {
+                qemu_freebsd_dir_cache_clear_locked(i);
+            }
+            qemu_freebsd_dir_cache_state->fork_in_progress = false;
+            pthread_cond_broadcast(&qemu_freebsd_dir_cache_state->fork_cond);
+            break;
+        }
+        if (error != 0) {
+            pthread_mutex_unlock(&qemu_freebsd_dir_cache_mutex);
+            return;
+        }
+    }
+    qemu_freebsd_dir_cache_state->fork_generation++;
+    if (qemu_freebsd_dir_cache_state->fork_generation == 0) {
+        qemu_freebsd_dir_cache_state->fork_generation++;
+    }
+    qemu_freebsd_dir_cache_state->fork_ack_generation = 0;
+    qemu_freebsd_dir_cache_state->fork_in_progress = true;
+    qemu_freebsd_dir_cache_state->fork_parent_pid = getpid();
+    qemu_freebsd_dir_cache_fork_generation =
+        qemu_freebsd_dir_cache_state->fork_generation;
+    qemu_freebsd_dir_cache_fork_parent_pid = getpid();
+    pthread_mutex_unlock(&qemu_freebsd_dir_cache_mutex);
+}
+
+void qemu_freebsd_dir_cache_fork_end(pid_t pid)
+{
+    uint64_t generation = qemu_freebsd_dir_cache_fork_generation;
+    pid_t parent_pid = qemu_freebsd_dir_cache_fork_parent_pid;
+
+    qemu_freebsd_dir_cache_fork_generation = 0;
+    qemu_freebsd_dir_cache_fork_parent_pid = 0;
+    if (!qemu_freebsd_dir_cache_shared || generation == 0 ||
+        !qemu_freebsd_dir_cache_lock()) {
+        return;
+    }
+    if (pid < 0) {
+        if (qemu_freebsd_dir_cache_state->fork_in_progress &&
+            qemu_freebsd_dir_cache_state->fork_generation == generation &&
+            qemu_freebsd_dir_cache_state->fork_parent_pid == parent_pid) {
+            qemu_freebsd_dir_cache_state->fork_in_progress = false;
+            pthread_cond_broadcast(&qemu_freebsd_dir_cache_state->fork_cond);
+        }
+        pthread_mutex_unlock(&qemu_freebsd_dir_cache_mutex);
+        return;
+    }
+    if (pid > 0) {
+        struct timespec deadline;
+        size_t i;
+
+        if (!qemu_freebsd_dir_cache_state->fork_in_progress ||
+            qemu_freebsd_dir_cache_state->fork_generation != generation ||
+            qemu_freebsd_dir_cache_state->fork_parent_pid != parent_pid) {
+            pthread_mutex_unlock(&qemu_freebsd_dir_cache_mutex);
+            return;
+        }
+        if (clock_gettime(CLOCK_MONOTONIC, &deadline) != 0) {
+            for (i = 0; i < QEMU_FREEBSD_DIRENT_CACHE_SLOTS; i++) {
+                qemu_freebsd_dir_cache_clear_locked(i);
+            }
+            qemu_freebsd_dir_cache_state->fork_in_progress = false;
+            pthread_cond_broadcast(&qemu_freebsd_dir_cache_state->fork_cond);
+            pthread_mutex_unlock(&qemu_freebsd_dir_cache_mutex);
+            return;
+        }
+        deadline.tv_sec += 2;
+        while (qemu_freebsd_dir_cache_state->fork_in_progress &&
+               qemu_freebsd_dir_cache_state->fork_generation == generation &&
+               qemu_freebsd_dir_cache_state->fork_ack_generation != generation) {
+            int error = pthread_cond_timedwait(
+                &qemu_freebsd_dir_cache_state->fork_cond,
+                &qemu_freebsd_dir_cache_mutex, &deadline);
+
+            if (error == ETIMEDOUT || error == EOWNERDEAD) {
+                for (i = 0; i < QEMU_FREEBSD_DIRENT_CACHE_SLOTS; i++) {
+                    qemu_freebsd_dir_cache_clear_locked(i);
+                }
+                if (error == EOWNERDEAD) {
+                    if (pthread_mutex_consistent(&qemu_freebsd_dir_cache_mutex) != 0) {
+                        pthread_mutex_unlock(&qemu_freebsd_dir_cache_mutex);
+                        return;
+                    }
+                }
+                qemu_freebsd_dir_cache_state->fork_in_progress = false;
+                pthread_cond_broadcast(&qemu_freebsd_dir_cache_state->fork_cond);
+                break;
+            }
+            if (error != 0) {
+                break;
+            }
+        }
+        if (qemu_freebsd_dir_cache_state->fork_generation == generation &&
+            qemu_freebsd_dir_cache_state->fork_ack_generation == generation) {
+            qemu_freebsd_dir_cache_state->fork_in_progress = false;
+            pthread_cond_broadcast(&qemu_freebsd_dir_cache_state->fork_cond);
+        }
+        pthread_mutex_unlock(&qemu_freebsd_dir_cache_mutex);
+        return;
+    }
+
+    /* Register this fork generation before a nested fork may begin. */
+    {
+    pid_t child_pid = getpid();
+    size_t i, j, k;
+
+    if (!qemu_freebsd_dir_cache_state->fork_in_progress ||
+        qemu_freebsd_dir_cache_state->fork_generation != generation ||
+        qemu_freebsd_dir_cache_state->fork_parent_pid != parent_pid ||
+        getppid() != parent_pid) {
+        pthread_mutex_unlock(&qemu_freebsd_dir_cache_mutex);
+        return;
+    }
+    for (i = 0; i < QEMU_FREEBSD_DIRENT_CACHE_SLOTS; i++) {
+        if (!qemu_freebsd_dir_caches[i].active) {
+            continue;
+        }
+        for (j = 0; j < QEMU_FREEBSD_DIRENT_CACHE_ALIASES; j++) {
+            int inherited_fd;
+
+            if (qemu_freebsd_dir_caches[i].aliases[j].pid != parent_pid) {
+                continue;
+            }
+            inherited_fd = qemu_freebsd_dir_caches[i].aliases[j].fd;
+            for (k = 0; k < QEMU_FREEBSD_DIRENT_CACHE_ALIASES; k++) {
+                if (qemu_freebsd_dir_caches[i].aliases[k].fd < 0) {
+                    qemu_freebsd_dir_caches[i].aliases[k].pid = child_pid;
+                    qemu_freebsd_dir_caches[i].aliases[k].fd = inherited_fd;
+                    break;
+                }
+            }
+            if (k == QEMU_FREEBSD_DIRENT_CACHE_ALIASES) {
+                qemu_freebsd_dir_cache_clear_locked(i);
+                break;
+            }
+        }
+    }
+    qemu_freebsd_dir_cache_state->fork_ack_generation = generation;
+    pthread_cond_broadcast(&qemu_freebsd_dir_cache_state->fork_cond);
+    }
+    pthread_mutex_unlock(&qemu_freebsd_dir_cache_mutex);
+}
+
+static void qemu_freebsd_dir_cache_drop_process(void)
+{
+    pid_t pid = getpid();
+    size_t i, j;
+
+    if (!qemu_freebsd_dir_cache_lock()) {
+        return;
+    }
+    for (i = 0; i < QEMU_FREEBSD_DIRENT_CACHE_SLOTS; i++) {
+        bool any = false;
+
+        if (!qemu_freebsd_dir_caches[i].active) {
+            continue;
+        }
+        for (j = 0; j < QEMU_FREEBSD_DIRENT_CACHE_ALIASES; j++) {
+            if (qemu_freebsd_dir_caches[i].aliases[j].pid == pid) {
+                qemu_freebsd_dir_caches[i].aliases[j].pid = 0;
+                qemu_freebsd_dir_caches[i].aliases[j].fd = -1;
+            }
+            any |= qemu_freebsd_dir_caches[i].aliases[j].fd >= 0;
+        }
+        if (!any) {
+            qemu_freebsd_dir_cache_clear_locked(i);
+        }
+    }
+    pthread_mutex_unlock(&qemu_freebsd_dir_cache_mutex);
+}
+
 static int qemu_freebsd_getdents(int fd, void *output, unsigned int count,
                                  bool wide)
 {
-    const size_t capacity = count > 64 * 1024 ? 64 * 1024 : count;
-    const size_t native_capacity = capacity / 2;
+    const size_t capacity = count > QEMU_FREEBSD_DIRENT_NATIVE_MAX
+        ? QEMU_FREEBSD_DIRENT_NATIVE_MAX : count;
     const size_t name_offset = wide ? 19 : 2 * sizeof(unsigned long) + sizeof(uint16_t);
     const size_t alignment = wide ? sizeof(uint64_t) : sizeof(unsigned long);
-    char *native_entries;
-    size_t native_offset = 0;
+    struct qemu_freebsd_dir_cache *cache = NULL;
+    struct stat st;
+    size_t native_capacity = 4096;
     size_t output_offset = 0;
-    long base_offset = 0;
     ssize_t native_bytes;
+    int slot;
+    int result = -1;
+    size_t i, j;
 
     if (count == 0) {
         return 0;
@@ -440,35 +889,78 @@ static int qemu_freebsd_getdents(int fd, void *output, unsigned int count,
         errno = EFAULT;
         return -1;
     }
-    /* The PS5 SDK exposes FreeBSD 11 dirents (8-byte header, 4-byte
-     * alignment), which can expand by up to 2x as Linux dirent64 records.
-     * Bound the native read so every returned record fits without rewinding
-     * a directory whose offsets may be opaque (for example, NFS cookies).
-     */
-    if (native_capacity < 12) {
-        errno = EINVAL;
-        return -1;
-    }
-    native_entries = malloc(native_capacity);
-    if (!native_entries) {
-        return -1;
-    }
-    native_bytes = getdirentries(fd, native_entries, (int)native_capacity,
-                                 &base_offset);
-    if (native_bytes < 0) {
-        int saved_errno = errno;
-        free(native_entries);
-        errno = saved_errno;
-        return -1;
-    }
-    if ((size_t)native_bytes > native_capacity) {
-        free(native_entries);
+    if (!qemu_freebsd_dir_cache_shared || !qemu_freebsd_dir_cache_lock()) {
         errno = EIO;
         return -1;
     }
+    slot = qemu_freebsd_dir_cache_find_locked(fd);
+    if (slot < 0) {
+        slot = -1;
+        for (i = 0; i < QEMU_FREEBSD_DIRENT_CACHE_SLOTS; i++) {
+            if (!qemu_freebsd_dir_caches[i].active) {
+                slot = (int)i;
+                qemu_freebsd_dir_caches[i].active = true;
+                qemu_freebsd_dir_caches[i].aliases[0].pid = getpid();
+                qemu_freebsd_dir_caches[i].aliases[0].fd = fd;
+                for (j = 1; j < QEMU_FREEBSD_DIRENT_CACHE_ALIASES; j++) {
+                    qemu_freebsd_dir_caches[i].aliases[j].pid = 0;
+                    qemu_freebsd_dir_caches[i].aliases[j].fd = -1;
+                }
+                break;
+            }
+        }
+        if (slot < 0) {
+            errno = ENOMEM;
+            goto done;
+        }
+        cache = &qemu_freebsd_dir_caches[slot];
+        if (fstat(fd, &st) == 0 && st.st_blksize > 0 &&
+            (size_t)st.st_blksize > native_capacity) {
+            native_capacity = (size_t)st.st_blksize;
+        }
+        if (capacity / 2 > native_capacity) {
+            native_capacity = capacity / 2;
+        }
+        if (native_capacity > QEMU_FREEBSD_DIRENT_NATIVE_MAX) {
+            native_capacity = QEMU_FREEBSD_DIRENT_NATIVE_MAX;
+        }
+        for (;;) {
+            native_bytes = getdirentries(fd, (char *)cache->entries,
+                                         (int)native_capacity,
+                                         &cache->base_offset);
+            if (native_bytes >= 0 || errno != EINVAL ||
+                native_capacity == QEMU_FREEBSD_DIRENT_NATIVE_MAX) {
+                break;
+            }
+            native_capacity *= 2;
+            if (native_capacity > QEMU_FREEBSD_DIRENT_NATIVE_MAX) {
+                native_capacity = QEMU_FREEBSD_DIRENT_NATIVE_MAX;
+            }
+        }
+        if (native_bytes < 0) {
+            int saved_errno = errno;
+            qemu_freebsd_dir_cache_clear_locked((size_t)slot);
+            errno = saved_errno;
+            goto done;
+        }
+        if ((size_t)native_bytes > native_capacity) {
+            qemu_freebsd_dir_cache_clear_locked((size_t)slot);
+            errno = EIO;
+            goto done;
+        }
+        cache->length = (size_t)native_bytes;
+        cache->offset = 0;
+        if (cache->length == 0) {
+            qemu_freebsd_dir_cache_clear_locked((size_t)slot);
+            result = 0;
+            goto done;
+        }
+    } else {
+        cache = &qemu_freebsd_dir_caches[slot];
+    }
 
-    while (native_offset < (size_t)native_bytes) {
-        const size_t remaining = (size_t)native_bytes - native_offset;
+    while (cache->offset < cache->length) {
+        const size_t remaining = cache->length - cache->offset;
         const struct dirent *entry;
         size_t name_room;
         size_t name_length;
@@ -479,42 +971,46 @@ static int qemu_freebsd_getdents(int fd, void *output, unsigned int count,
         int64_t offset_64;
 
         if (remaining < offsetof(struct dirent, d_name)) {
-            free(native_entries);
+            qemu_freebsd_dir_cache_clear_locked((size_t)slot);
             errno = EIO;
-            return -1;
+            goto done;
         }
-        entry = (const struct dirent *)(native_entries + native_offset);
+        entry = (const struct dirent *)(cache->entries + cache->offset);
         name_room = entry->d_reclen > offsetof(struct dirent, d_name)
             ? entry->d_reclen - offsetof(struct dirent, d_name) : 0;
         name_length = entry->d_namlen;
         if (entry->d_reclen < offsetof(struct dirent, d_name) + 1 ||
             entry->d_reclen % sizeof(uint32_t) != 0 ||
-            entry->d_reclen > remaining ||
-            name_length == 0 ||
+            entry->d_reclen > remaining || name_length == 0 ||
             name_length >= sizeof(entry->d_name) ||
             name_length >= name_room || entry->d_name[name_length] != '\0') {
-            free(native_entries);
+            qemu_freebsd_dir_cache_clear_locked((size_t)slot);
             errno = EIO;
-            return -1;
+            goto done;
         }
 
         record_length = name_offset + name_length + (wide ? 1 : 2);
         record_length = (record_length + alignment - 1) & ~(alignment - 1);
-        if (record_length > UINT16_MAX || record_length > capacity - output_offset) {
-            free(native_entries);
+        if (record_length > UINT16_MAX) {
+            qemu_freebsd_dir_cache_clear_locked((size_t)slot);
             errno = EIO;
-            return -1;
+            goto done;
+        }
+        if (record_length > capacity - output_offset) {
+            if (output_offset == 0) {
+                errno = EINVAL;
+                goto done;
+            }
+            break;
         }
 
         record = (char *)output + output_offset;
         memset(record, 0, record_length);
         record_length_16 = (uint16_t)record_length;
         inode_64 = (uint64_t)entry->d_fileno;
-        /* The PS5 SDK's FreeBSD 11 dirent has no per-entry offset. Preserve
-         * the valid block cookie from getdirentries; enumeration itself is
-         * ordered and independent of this opaque Linux d_off value.
-         */
-        offset_64 = (int64_t)base_offset;
+        /* FreeBSD 11 dirents have no per-entry offset. base_offset is the
+         * filesystem's block cookie; do not derive offsets from d_reclen. */
+        offset_64 = (int64_t)cache->base_offset;
         if (wide) {
             memcpy(record, &inode_64, sizeof(inode_64));
             memcpy(record + 8, &offset_64, sizeof(offset_64));
@@ -531,11 +1027,15 @@ static int qemu_freebsd_getdents(int fd, void *output, unsigned int count,
         }
         memcpy(record + name_offset, entry->d_name, name_length + 1);
         output_offset += record_length;
-        native_offset += entry->d_reclen;
+        cache->offset += entry->d_reclen;
     }
-
-    free(native_entries);
-    return (int)output_offset;
+    if (cache->offset == cache->length) {
+        qemu_freebsd_dir_cache_clear_locked((size_t)slot);
+    }
+    result = (int)output_offset;
+done:
+    pthread_mutex_unlock(&qemu_freebsd_dir_cache_mutex);
+    return result;
 }
 #endif
 
@@ -566,6 +1066,312 @@ _syscall3(int, sys_getdents64, unsigned int, fd, struct linux_dirent64 *, dirp, 
     if source.count(getdents) != 1:
         raise SystemExit("expected one QEMU getdents wrapper block")
     source = source.replace(getdents, getdents_freebsd, 1)
+
+    close_case = """    case TARGET_NR_close:
+        fd_trans_unregister(arg1);
+        return get_errno(close(arg1));"""
+    close_case_freebsd = """    case TARGET_NR_close:
+#ifdef CONFIG_FREEBSD
+        if (qemu_freebsd_dir_cache_lock()) {
+        fd_trans_unregister(arg1);
+        {
+            int close_result = close(arg1);
+            qemu_freebsd_dir_cache_detach_locked(arg1);
+            pthread_mutex_unlock(&qemu_freebsd_dir_cache_mutex);
+            return get_errno(close_result);
+        }
+        }
+        fd_trans_unregister(arg1);
+        return get_errno(close(arg1));
+#else
+        fd_trans_unregister(arg1);
+        return get_errno(close(arg1));
+#endif"""
+    if source.count(close_case) != 1:
+        raise SystemExit("expected one close syscall case")
+    source = source.replace(close_case, close_case_freebsd, 1)
+
+    close_range_call = """        ret = get_errno(sys_close_range(arg1, arg2, arg3));
+        if (ret == 0 && !(arg3 & CLOSE_RANGE_CLOEXEC)) {
+            abi_long fd, maxfd;
+            maxfd = MIN(arg2, target_fd_max);
+            for (fd = arg1; fd < maxfd; fd++) {
+                fd_trans_unregister(fd);
+            }
+        }
+        return ret;"""
+    close_range_freebsd = """#ifdef CONFIG_FREEBSD
+        if (qemu_freebsd_dir_cache_lock()) {
+        ret = get_errno(sys_close_range(arg1, arg2, arg3));
+        if (ret == 0 && !(arg3 & CLOSE_RANGE_CLOEXEC)) {
+            abi_long fd;
+            for (fd = arg1; fd <= arg2 && fd < target_fd_max; fd++) {
+                fd_trans_unregister(fd);
+                qemu_freebsd_dir_cache_detach_locked(fd);
+            }
+        }
+        pthread_mutex_unlock(&qemu_freebsd_dir_cache_mutex);
+        return ret;"""
+    close_range_freebsd += """
+        }
+#endif
+        ret = get_errno(sys_close_range(arg1, arg2, arg3));
+        if (ret == 0 && !(arg3 & CLOSE_RANGE_CLOEXEC)) {
+#ifdef CONFIG_FREEBSD
+            abi_long fd;
+            for (fd = arg1; fd <= arg2 && fd < target_fd_max; fd++) {
+                fd_trans_unregister(fd);
+            }
+#else
+            abi_long fd, maxfd;
+            maxfd = MIN(arg2, target_fd_max);
+            for (fd = arg1; fd < maxfd; fd++) {
+                fd_trans_unregister(fd);
+            }
+#endif
+        }
+        return ret;"""
+    if source.count(close_range_call) != 1:
+        raise SystemExit("expected one close_range syscall case")
+    source = source.replace(close_range_call, close_range_freebsd, 1)
+
+    lseek_case = """#ifdef TARGET_NR_lseek
+    case TARGET_NR_lseek:
+        return get_errno(lseek(arg1, arg2, arg3));
+#endif"""
+    lseek_case_freebsd = """#ifdef TARGET_NR_lseek
+    case TARGET_NR_lseek:
+#ifdef CONFIG_FREEBSD
+        if (!qemu_freebsd_dir_cache_lock()) {
+            return get_errno(lseek(arg1, arg2, arg3));
+        }
+        ret = get_errno(lseek(arg1, arg2, arg3));
+        if (!is_error(ret)) {
+            qemu_freebsd_dir_cache_invalidate_locked(arg1);
+        }
+        pthread_mutex_unlock(&qemu_freebsd_dir_cache_mutex);
+        return ret;
+#else
+        return get_errno(lseek(arg1, arg2, arg3));
+#endif
+#endif"""
+    if source.count(lseek_case) != 1:
+        raise SystemExit("expected one lseek syscall case")
+    source = source.replace(lseek_case, lseek_case_freebsd, 1)
+
+    dup_case = """    case TARGET_NR_dup:
+        ret = get_errno(dup(arg1));
+        if (ret >= 0) {
+            fd_trans_dup(arg1, ret);
+        }
+        return ret;"""
+    dup_case_freebsd = """    case TARGET_NR_dup:
+#ifdef CONFIG_FREEBSD
+        if (!qemu_freebsd_dir_cache_lock()) {
+            ret = get_errno(dup(arg1));
+            if (ret >= 0) {
+                fd_trans_dup(arg1, ret);
+            }
+            return ret;
+        }
+#endif
+        ret = get_errno(dup(arg1));
+        if (ret >= 0) {
+#ifdef CONFIG_FREEBSD
+            if (!qemu_freebsd_dir_cache_dup_locked(arg1, ret)) {
+                close(ret);
+                ret = -TARGET_EMFILE;
+            }
+#endif
+            if (ret >= 0) {
+                fd_trans_dup(arg1, ret);
+            }
+        }
+#ifdef CONFIG_FREEBSD
+        pthread_mutex_unlock(&qemu_freebsd_dir_cache_mutex);
+#endif
+        return ret;"""
+    if source.count(dup_case) != 1:
+        raise SystemExit("expected one dup syscall case")
+    source = source.replace(dup_case, dup_case_freebsd, 1)
+
+    dup2_case = """    case TARGET_NR_dup2:
+        ret = get_errno(dup2(arg1, arg2));
+        if (ret >= 0) {
+            fd_trans_dup(arg1, arg2);
+        }
+        return ret;"""
+    dup2_case_freebsd = """    case TARGET_NR_dup2:
+#ifdef CONFIG_FREEBSD
+        if (!qemu_freebsd_dir_cache_lock()) {
+            ret = get_errno(dup2(arg1, arg2));
+            if (ret >= 0) {
+                fd_trans_dup(arg1, arg2);
+            }
+            return ret;
+        }
+        if (!qemu_freebsd_dir_cache_can_dup_locked(arg1, arg2)) {
+            pthread_mutex_unlock(&qemu_freebsd_dir_cache_mutex);
+            return -TARGET_EMFILE;
+        }
+#endif
+        ret = get_errno(dup2(arg1, arg2));
+        if (ret >= 0) {
+#ifdef CONFIG_FREEBSD
+            if (!qemu_freebsd_dir_cache_dup_locked(arg1, arg2)) {
+                qemu_freebsd_dir_cache_invalidate_locked(arg1);
+            }
+#endif
+            if (ret >= 0) {
+                fd_trans_dup(arg1, arg2);
+            }
+        }
+#ifdef CONFIG_FREEBSD
+        pthread_mutex_unlock(&qemu_freebsd_dir_cache_mutex);
+#endif
+        return ret;"""
+    if source.count(dup2_case) != 1:
+        raise SystemExit("expected one dup2 syscall case")
+    source = source.replace(dup2_case, dup2_case_freebsd, 1)
+
+    dup3_case = """        ret = get_errno(dup3(arg1, arg2, host_flags));
+        if (ret >= 0) {
+            fd_trans_dup(arg1, arg2);
+        }
+        return ret;"""
+    dup3_case_freebsd = """#ifdef CONFIG_FREEBSD
+        if (!qemu_freebsd_dir_cache_lock()) {
+            ret = get_errno(dup3(arg1, arg2, host_flags));
+            if (ret >= 0) {
+                fd_trans_dup(arg1, arg2);
+            }
+            return ret;
+        }
+        if (!qemu_freebsd_dir_cache_can_dup_locked(arg1, arg2)) {
+            pthread_mutex_unlock(&qemu_freebsd_dir_cache_mutex);
+            return -TARGET_EMFILE;
+        }
+#endif
+        ret = get_errno(dup3(arg1, arg2, host_flags));
+        if (ret >= 0) {
+#ifdef CONFIG_FREEBSD
+            if (!qemu_freebsd_dir_cache_dup_locked(arg1, arg2)) {
+                qemu_freebsd_dir_cache_invalidate_locked(arg1);
+            }
+#endif
+            if (ret >= 0) {
+                fd_trans_dup(arg1, arg2);
+            }
+        }
+#ifdef CONFIG_FREEBSD
+        pthread_mutex_unlock(&qemu_freebsd_dir_cache_mutex);
+#endif
+        return ret;"""
+    if source.count(dup3_case) != 1:
+        raise SystemExit("expected one dup3 syscall case")
+    source = source.replace(dup3_case, dup3_case_freebsd, 1)
+
+    fcntl_function = """    abi_long ret;
+    int host_cmd = target_to_host_fcntl_cmd(cmd);
+
+    if (host_cmd == -TARGET_EINVAL)"""
+    fcntl_function_freebsd = """    abi_long ret;
+    int host_cmd = target_to_host_fcntl_cmd(cmd);
+#ifdef CONFIG_FREEBSD
+    bool dir_cache_dup = cmd == TARGET_F_DUPFD;
+    bool dir_cache_locked = false;
+#ifdef TARGET_F_DUPFD_CLOEXEC
+    dir_cache_dup |= cmd == TARGET_F_DUPFD_CLOEXEC;
+#endif
+#endif
+
+    if (host_cmd == -TARGET_EINVAL)"""
+    if source.count(fcntl_function) != 1:
+        raise SystemExit("expected one do_fcntl prologue")
+    source = source.replace(fcntl_function, fcntl_function_freebsd, 1)
+    fcntl_switch = """    switch(cmd) {
+    case TARGET_F_GETLK:"""
+    fcntl_switch_freebsd = """#ifdef CONFIG_FREEBSD
+    if (dir_cache_dup) {
+        dir_cache_locked = qemu_freebsd_dir_cache_lock();
+    }
+#endif
+    switch(cmd) {
+    case TARGET_F_GETLK:"""
+    if source.count(fcntl_switch) != 1:
+        raise SystemExit("expected one do_fcntl switch")
+    source = source.replace(fcntl_switch, fcntl_switch_freebsd, 1)
+    fcntl_return = """    }
+    return ret;
+}
+
+#ifdef USE_UID16"""
+    fcntl_return_freebsd = """    }
+#ifdef CONFIG_FREEBSD
+    if (dir_cache_locked) {
+        if (ret >= 0 && !qemu_freebsd_dir_cache_dup_locked(fd, ret)) {
+            close(ret);
+            ret = -TARGET_EMFILE;
+        }
+        pthread_mutex_unlock(&qemu_freebsd_dir_cache_mutex);
+    }
+#endif
+    return ret;
+}
+
+#ifdef USE_UID16"""
+    if source.count(fcntl_return) != 1:
+        raise SystemExit("expected one do_fcntl return")
+    source = source.replace(fcntl_return, fcntl_return_freebsd, 1)
+
+    llseek_call = """#if !defined(__NR_llseek)
+            res = lseek(arg1, ((uint64_t)arg2 << 32) | (abi_ulong)arg3, arg5);"""
+    llseek_call_freebsd = """#ifdef CONFIG_FREEBSD
+            bool dir_cache_locked = qemu_freebsd_dir_cache_lock();
+#endif
+#if !defined(__NR_llseek)
+            res = lseek(arg1, ((uint64_t)arg2 << 32) | (abi_ulong)arg3, arg5);"""
+    if source.count(llseek_call) != 1:
+        raise SystemExit("expected one llseek host call")
+    source = source.replace(llseek_call, llseek_call_freebsd, 1)
+
+    llseek_result = """            if ((ret == 0) && put_user_s64(res, arg4)) {"""
+    llseek_result_freebsd = """#ifdef CONFIG_FREEBSD
+            if (dir_cache_locked && ret == 0) {
+                qemu_freebsd_dir_cache_invalidate_locked(arg1);
+            }
+            if (dir_cache_locked) {
+                pthread_mutex_unlock(&qemu_freebsd_dir_cache_mutex);
+            }
+#endif
+            if ((ret == 0) && put_user_s64(res, arg4)) {"""
+    if source.count(llseek_result) != 1:
+        raise SystemExit("expected one llseek result copy")
+    source = source.replace(llseek_result, llseek_result_freebsd, 1)
+
+    process_exit = """        preexit_cleanup(cpu_env, arg1);
+        _exit(arg1);"""
+    process_exit_freebsd = """#ifdef CONFIG_FREEBSD
+        qemu_freebsd_dir_cache_drop_process();
+#endif
+        preexit_cleanup(cpu_env, arg1);
+        _exit(arg1);"""
+    if source.count(process_exit) != 1:
+        raise SystemExit("expected one final exit syscall path")
+    source = source.replace(process_exit, process_exit_freebsd, 1)
+
+    process_exit_group = """    case TARGET_NR_exit_group:
+        preexit_cleanup(cpu_env, arg1);
+        return get_errno(exit_group(arg1));"""
+    process_exit_group_freebsd = """    case TARGET_NR_exit_group:
+#ifdef CONFIG_FREEBSD
+        qemu_freebsd_dir_cache_drop_process();
+#endif
+        preexit_cleanup(cpu_env, arg1);
+        return get_errno(exit_group(arg1));"""
+    if source.count(process_exit_group) != 1:
+        raise SystemExit("expected one exit_group syscall path")
+    source = source.replace(process_exit_group, process_exit_group_freebsd, 1)
 
     getrandom = """#if defined(TARGET_NR_getrandom) && defined(__NR_getrandom)
 _syscall3(int, getrandom, void *, buf, size_t, buflen, unsigned int, flags)
@@ -649,6 +1455,37 @@ _syscall2(int, sys_getcwd1, char *, buf, size_t, size)
     )
 
     path.write_text(source, encoding="utf-8", newline="\n")
+
+    replace_once(
+        root,
+        "linux-user/user-internals.h",
+        "void fork_end(pid_t pid);",
+        """void fork_end(pid_t pid);
+#ifdef CONFIG_FREEBSD
+void qemu_freebsd_dir_cache_fork_start(void);
+void qemu_freebsd_dir_cache_fork_end(pid_t pid);
+#endif""",
+    )
+    replace_once(
+        root,
+        "linux-user/main.c",
+        "    fd_trans_prefork();\n}",
+        """    fd_trans_prefork();
+#ifdef CONFIG_FREEBSD
+    qemu_freebsd_dir_cache_fork_start();
+#endif
+}""",
+    )
+    replace_once(
+        root,
+        "linux-user/main.c",
+        "    clone_fork_end(child);\n    /*",
+        """    clone_fork_end(child);
+#ifdef CONFIG_FREEBSD
+    qemu_freebsd_dir_cache_fork_end(pid);
+#endif
+    /*""",
+    )
 
 
 def patch_freebsd_safe_syscalls(root: Path) -> None:

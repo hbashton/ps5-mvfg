@@ -37,6 +37,139 @@ _start:
     cmpb $0, 20(%rsi)
     jne fail
 
+    /* The native block read leaves entries queued; dup shares that queue. */
+    mov $32, %eax              /* dup */
+    mov %r12d, %edi
+    syscall
+    cmp $-4095, %rax
+    jae fail
+    mov %r12d, %r14d
+    mov %eax, %r12d
+    mov $3, %eax               /* close */
+    mov %r14d, %edi
+    syscall
+
+    /* The duplicate must continue with '..', even after closing the original. */
+    mov $217, %eax             /* getdents64 */
+    mov %r12d, %edi
+    lea dir_buffer(%rip), %rsi
+    mov $24, %edx
+    syscall
+    cmp $24, %rax
+    jne fail
+    cmpw $24, 16(%rsi)
+    jne fail
+    cmpb $'.', 19(%rsi)
+    jne fail
+    cmpb $'.', 20(%rsi)
+    jne fail
+    cmpb $0, 21(%rsi)
+    jne fail
+
+    /* Seeking invalidates the queued remainder and starts enumeration anew. */
+    mov $8, %eax               /* lseek */
+    mov %r12d, %edi
+    xor %esi, %esi
+    xor %edx, %edx             /* SEEK_SET */
+    syscall
+    test %rax, %rax
+    jne fail
+    mov $217, %eax             /* getdents64 */
+    mov %r12d, %edi
+    lea dir_buffer(%rip), %rsi
+    mov $24, %edx
+    syscall
+    cmp $24, %rax
+    jne fail
+    cmpb $'.', 19(%rsi)
+    jne fail
+    cmpb $0, 20(%rsi)
+    jne fail
+
+    /* Forked guest processes must drain one shared cached native block. */
+    mov $57, %eax              /* fork */
+    syscall
+    test %rax, %rax
+    jz .fork_child
+    cmp $-4095, %rax
+    jae fail
+    mov %eax, %r13d
+    mov $61, %eax              /* wait4 */
+    mov %r13d, %edi
+    lea wait_status(%rip), %rsi
+    xor %edx, %edx
+    xor %r10d, %r10d
+    syscall
+    cmp %r13d, %eax
+    jne fail
+    cmpl $0, wait_status(%rip)
+    jne fail
+
+    /* Parent resumes after child's '..'; a copied cache would repeat it. */
+    mov $217, %eax             /* getdents64 */
+    mov %r12d, %edi
+    lea dir_buffer(%rip), %rsi
+    mov $32768, %edx
+    syscall
+    cmp $24, %rax
+    jb fail
+    cmpb $'.', 19(%rsi)
+    jne .fork_parent_ok
+    cmpb $0, 20(%rsi)
+    je fail
+    cmpb $'.', 20(%rsi)
+    jne .fork_parent_ok
+    cmpb $0, 21(%rsi)
+    je fail
+.fork_parent_ok:
+    jmp .fork_test_done
+
+.fork_child:
+    /* A nested fork must not overwrite the outer fork's cache handshake. */
+    mov $57, %eax              /* fork */
+    syscall
+    test %rax, %rax
+    jz .nested_fork_child
+    cmp $-4095, %rax
+    jae fail
+    mov %eax, %r15d
+    mov $61, %eax              /* wait4 */
+    mov %r15d, %edi
+    lea wait_status(%rip), %rsi
+    xor %edx, %edx
+    xor %r10d, %r10d
+    syscall
+    cmp %r15d, %eax
+    jne fail
+    cmpl $0, wait_status(%rip)
+    jne fail
+    jmp .nested_fork_done
+
+.nested_fork_child:
+    mov $60, %eax              /* exit */
+    xor %edi, %edi
+    syscall
+
+.nested_fork_done:
+    mov $217, %eax             /* getdents64 */
+    mov %r12d, %edi
+    lea dir_buffer(%rip), %rsi
+    mov $24, %edx
+    syscall
+    cmp $24, %rax
+    jne fail
+    cmpb $'.', 19(%rsi)
+    jne fail
+    cmpb $'.', 20(%rsi)
+    jne fail
+    cmpb $0, 21(%rsi)
+    jne fail
+    mov $60, %eax              /* exit */
+    xor %edi, %edi
+    syscall
+
+.fork_test_done:
+
     mov $3, %eax               /* close */
     mov %r12d, %edi
     syscall
@@ -144,3 +277,5 @@ dir_buffer:
     .skip 32768
 random_buffer:
     .skip 16
+wait_status:
+    .skip 4
