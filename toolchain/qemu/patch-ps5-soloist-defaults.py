@@ -14,6 +14,7 @@ DEFAULTS = "\n".join((
     "     * either the local PipeWire sink service or the Soloist Connect client. */",
     "    static char launch_mode[16];",
     "    static char soloist_api_key[4096];",
+    '    static char guest_library_path[] = "LD_LIBRARY_PATH=/usr/lib:/usr/lib64:/usr/lib/x86_64-linux-gnu:/lib:/lib64:/lib/x86_64-linux-gnu";',
     "    static char *pipewire_argv[] = {",
     '        "qemu-x86_64-ps5",',
     '        "-L", "/data/gta6-fm/spotify/rootfs",',
@@ -26,6 +27,7 @@ DEFAULTS = "\n".join((
     '        "-E", "PIPEWIRE_CONFIG_DIR=/opt/gta6fm/pipewire",',
     '        "-E", "ALSA_CONFIG_PATH=/opt/gta6fm/asound.conf",',
     '        "-E", "ALSA_PLUGIN_DIR=/opt/gta6fm/alsa-lib",',
+    '        "-E", guest_library_path,',
     '        "/data/gta6-fm/spotify/rootfs/usr/bin/pipewire",',
     '        "-c", "/opt/gta6fm/pipewire/pipewire.conf",',
     "        NULL,",
@@ -39,6 +41,7 @@ DEFAULTS = "\n".join((
     '        "-E", "XDG_CONFIG_HOME=/data/gta6-fm/spotify/auth/config",',
     '        "-E", "XDG_DATA_HOME=/data/gta6-fm/spotify/auth/data",',
     '        "-E", "XDG_CACHE_HOME=/data/gta6-fm/spotify/auth/cache",',
+    '        "-E", guest_library_path,',
     '        "/data/gta6-fm/spotify/rootfs/opt/spotify/soloist",',
     '        "--device-name", "GTA6-FM",',
     '        "--api-key", soloist_api_key,',
@@ -139,6 +142,7 @@ def main() -> int:
             '"--ws", "127.0.0.1:49327"',
             '"--pipewire-device", "GTA6-FM"',
             '"/data/gta6-fm/spotify/rootfs/usr/bin/pipewire"',
+            'static char guest_library_path[] = "LD_LIBRARY_PATH=',
         )
         if text.count(MARKER) != 1 or any(text.count(item) != 1 for item in required):
             print("partial PS5 Soloist defaults patch", file=sys.stderr)

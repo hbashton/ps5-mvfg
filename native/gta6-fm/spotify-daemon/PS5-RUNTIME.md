@@ -41,7 +41,8 @@ bridge plugin from the integrated build artifact. Prepare this layout:
     opt/gta6fm/pipewire/pipewire.conf
     opt/gta6fm/asound.conf
     opt/gta6fm/alsa-lib/libasound_module_pcm_gta6fm.so
-    ...PipeWire, SPA ALSA, ALSA, libc, and Soloist runtime libraries...
+    ...PipeWire, SPA ALSA, ALSA, PulseAudio client, libc, libstdc++,
+       and Soloist runtime libraries...
     etc/ssl/certs/...
   auth/
     soloist-api-key       # mode 0600, one line
@@ -54,9 +55,16 @@ bridge plugin from the integrated build artifact. Prepare this layout:
 ```
 
 Copy `ps5/pipewire.conf` and `alsa/asound.conf` from the artifact to their
-paths above. The Linux x86-64 rootfs must include the dynamic loader and every
+paths above. The Linux x86-64 rootfs must include its dynamic loader and every
 shared library and PipeWire SPA module required by the chosen Soloist and
-PipeWire builds. Keep it on console storage under the GTA6-FM data directory.
+PipeWire builds. In particular, include PipeWire's client library, the
+PulseAudio client library, the C++ runtime, the ALSA SPA module, and their
+dependencies. The launch environment searches the standard `/usr/lib`,
+`/usr/lib64`, and `x86_64-linux-gnu` library directories. This matches the
+dependencies declared by the pinned
+[NixOS Soloist package](https://github.com/NixOS/nixpkgs/blob/bb8027958e04b3295f744d1fa82f80c6b90b8699/pkgs/by-name/so/soloist/package.nix),
+which wraps Soloist with both PipeWire and PulseAudio client libraries. Keep
+the rootfs on console storage under the GTA6-FM data directory.
 
 Create `auth/soloist-api-key` with the Spotify developer device API key and
 restrict it to the console owner (`0600`). The provider rejects a symlink,
