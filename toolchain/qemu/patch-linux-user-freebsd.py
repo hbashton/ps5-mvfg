@@ -224,10 +224,32 @@ replace_once(
     "linux-user/syscall.c",
     "#include <linux/icmp.h>",
     """#ifdef CONFIG_FREEBSD
-/* Use the FreeBSD netinet definitions; Linux UAPI in6.h redeclares them. */
-#define _UAPI_LINUX_IN6_H
+/* Linux UAPI libc-compat.h assumes a non-glibc libc defines none of the
+ * conflicting IPv6 structures. FreeBSD already supplied them via netinet/in.h. */
+#undef __UAPI_DEF_IN6_ADDR
+#define __UAPI_DEF_IN6_ADDR 0
+#undef __UAPI_DEF_IN6_ADDR_ALT
+#define __UAPI_DEF_IN6_ADDR_ALT 0
+#undef __UAPI_DEF_SOCKADDR_IN6
+#define __UAPI_DEF_SOCKADDR_IN6 0
+#undef __UAPI_DEF_IPV6_MREQ
+#define __UAPI_DEF_IPV6_MREQ 0
+#undef __UAPI_DEF_IPPROTO_V6
+#define __UAPI_DEF_IPPROTO_V6 0
+#undef __UAPI_DEF_IPV6_OPTIONS
+#define __UAPI_DEF_IPV6_OPTIONS 0
+#undef __UAPI_DEF_IN6_PKTINFO
+#define __UAPI_DEF_IN6_PKTINFO 0
+#undef __UAPI_DEF_IP6_MTUINFO
+#define __UAPI_DEF_IP6_MTUINFO 0
 #endif
 #include <linux/icmp.h>""",
+)
+replace_once(
+    source_dir,
+    "linux-user/syscall.c",
+    "#include <netpacket/packet.h>",
+    "#ifndef CONFIG_FREEBSD\n#include <netpacket/packet.h>\n#endif",
 )
 replace_once(
     source_dir,
