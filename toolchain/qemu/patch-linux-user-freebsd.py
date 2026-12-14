@@ -671,6 +671,27 @@ replace_once(
 #endif
 """,
 )
+
+replace_once(
+    source_dir,
+    "meson.build",
+    """config_host_data.set('CONFIG_RTNETLINK',
+                     cc.has_header_symbol('linux/rtnetlink.h', 'IFLA_PROTO_DOWN'))""",
+    """config_host_data.set('CONFIG_RTNETLINK',
+                     host_machine.system() != 'freebsd' and
+                     cc.has_header_symbol('linux/rtnetlink.h', 'IFLA_PROTO_DOWN'))""",
+)
+replace_once(
+    source_dir,
+    "linux-user/fd-trans.c",
+    "#include <linux/netlink.h>",
+    """#ifdef CONFIG_FREEBSD
+/* FreeBSD supplies a compatible host netlink ABI; Linux UAPI redeclares it. */
+#include <netlink/netlink.h>
+#else
+#include <linux/netlink.h>
+#endif""",
+)
 replace_once(
     source_dir,
     "linux-user/mmap.c",
