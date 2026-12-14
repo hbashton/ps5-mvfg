@@ -144,6 +144,8 @@ jobs:
           git clone --filter=blob:none https://github.com/qemu/qemu.git "$qemu_src"
           git -C "$qemu_src" checkout 20c0565dea3cafee2ac9f1e9e28b4ee2b1df7746
           python3 toolchain/qemu/patch-linux-user-freebsd.py "$qemu_src"
+          python3 toolchain/qemu/patch-qemu-mmap-min-addr-ps5.py "$qemu_src/common-user/mmap-min-addr.c"
+          python3 toolchain/qemu/patch-qemu-mmap-min-addr-ps5.py "$qemu_src/common-user/mmap-min-addr.c"
           python3 toolchain/qemu/patch-linux-user-freebsd-signals.py "$qemu_src"
           python3 toolchain/qemu/patch-ps5-soloist-defaults.py "$qemu_src/linux-user/main.c"
           python3 toolchain/qemu/patch-ps5-soloist-defaults.py "$qemu_src/linux-user/main.c"
@@ -192,6 +194,7 @@ jobs:
             echo 'zlib https://github.com/madler/zlib/tree/v1.3.1'
             echo 'epoll-shim https://github.com/jiixyj/epoll-shim.git 18159584bb3d17e601b9315a7398ace018251bdc'
             echo 'epoll-shim PS5 Capsicum feature-probe patch from GTA6-FM revision '"$(git rev-parse HEAD)"
+            echo 'QEMU PS5 mmap-min-addr fallback from GTA6-FM revision '"$(git rev-parse HEAD)"
             echo 'PS5 SDK https://github.com/ps5-payload-dev/sdk/releases/tag/v0.50 sha256=2993a69e52fea04a32bf1753318fc60b3f918ab635bdf946870e7d1849557bb2'
           } > "$RUNNER_TEMP/qemu-ps5-source-manifest.txt"
           sha256sum "$RUNNER_TEMP/qemu-x86_64-ps5.elf" > "$RUNNER_TEMP/qemu-ps5-sha256.txt"
