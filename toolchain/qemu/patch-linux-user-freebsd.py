@@ -223,6 +223,34 @@ replace_once(
 replace_once(
     source_dir,
     "linux-user/syscall.c",
+    "#include <sys/resource.h>",
+    """#include <sys/resource.h>
+#ifdef CONFIG_FREEBSD
+/* Linux compatibility names required by QEMU's guest syscall tables. */
+typedef off_t loff_t;
+#ifndef MAP_FIXED_NOREPLACE
+#define MAP_FIXED_NOREPLACE (MAP_FIXED | MAP_EXCL)
+#endif
+#ifndef RLIMIT_LOCKS
+#define RLIMIT_LOCKS (-1)
+#endif
+#ifndef RLIMIT_MSGQUEUE
+#define RLIMIT_MSGQUEUE (-1)
+#endif
+#ifndef RLIMIT_NICE
+#define RLIMIT_NICE (-1)
+#endif
+#ifndef RLIMIT_RTPRIO
+#define RLIMIT_RTPRIO (-1)
+#endif
+#ifndef RLIMIT_SIGPENDING
+#define RLIMIT_SIGPENDING (-1)
+#endif
+#endif""",
+)
+replace_once(
+    source_dir,
+    "linux-user/syscall.c",
     "#define winsize host_winsize",
     """#ifdef CONFIG_FREEBSD
 /* Establish FreeBSD's winsize header guard before the Linux UAPI renames it. */
@@ -278,7 +306,29 @@ replace_once(
     source_dir,
     "linux-user/syscall.c",
     "#include <netpacket/packet.h>",
-    "#ifndef CONFIG_FREEBSD\n#include <netpacket/packet.h>\n#endif",
+    """#ifndef CONFIG_FREEBSD
+#include <netpacket/packet.h>
+#else
+/* These Linux-only address types are carried through QEMU's guest ABI. */
+#define AF_PACKET 17
+struct sockaddr_ll {
+    unsigned short sll_family;
+    unsigned short sll_protocol;
+    int sll_ifindex;
+    unsigned short sll_hatype;
+    unsigned char sll_pkttype;
+    unsigned char sll_halen;
+    unsigned char sll_addr[8];
+};
+#ifndef SCM_CREDENTIALS
+#define SCM_CREDENTIALS 2
+#endif
+struct ucred {
+    pid_t pid;
+    uid_t uid;
+    gid_t gid;
+};
+#endif""",
 )
 replace_once(
     source_dir,
@@ -1012,6 +1062,17 @@ abi_long target_madvise""",
 }
 
 abi_long target_madvise""",
+)
+replace_once(
+    source_dir,
+    "linux-user/qemu.h",
+    "#define SIGSET_T_SIZE (_NSIG / 8)",
+    """#ifdef CONFIG_FREEBSD
+#ifndef _NSIG
+#define _NSIG (SIGRTMAX + 1)
+#endif
+#endif
+#define SIGSET_T_SIZE (_NSIG / 8)""",
 )
 replace_once(
     source_dir,
