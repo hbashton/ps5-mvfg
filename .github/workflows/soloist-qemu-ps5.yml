@@ -112,6 +112,7 @@ jobs:
             -DCMAKE_INSTALL_PREFIX="$prefix" \
             -DCMAKE_INSTALL_LIBDIR=lib \
             -DCMAKE_INSTALL_PKGCONFIGDIR=lib/pkgconfig \
+            -DALLOWS_ONESHOT_TIMERS_WITH_TIMEOUT_ZERO:BOOL=OFF \
             -DBUILD_SHARED_LIBS=OFF \
             -DBUILD_TESTING=OFF
           cmake --build "$shim_src/build-ps5" --parallel
