@@ -35,6 +35,74 @@ replace_once(
 )
 replace_once(
     source_dir,
+    "linux-user/strace.c",
+    "#include <linux/in6.h>",
+    """#ifdef CONFIG_FREEBSD
+/* strace reports Linux guest ABI option values, not FreeBSD's host values. */
+#undef IPV6_ADDRFORM
+#define IPV6_ADDRFORM 1
+#undef IPV6_2292PKTINFO
+#define IPV6_2292PKTINFO 2
+#undef IPV6_2292HOPOPTS
+#define IPV6_2292HOPOPTS 3
+#undef IPV6_2292DSTOPTS
+#define IPV6_2292DSTOPTS 4
+#undef IPV6_2292RTHDR
+#define IPV6_2292RTHDR 5
+#undef IPV6_CHECKSUM
+#define IPV6_CHECKSUM 7
+#undef IPV6_2292HOPLIMIT
+#define IPV6_2292HOPLIMIT 8
+#undef IPV6_UNICAST_HOPS
+#define IPV6_UNICAST_HOPS 16
+#undef IPV6_MULTICAST_HOPS
+#define IPV6_MULTICAST_HOPS 18
+#undef IPV6_MULTICAST_LOOP
+#define IPV6_MULTICAST_LOOP 19
+#undef IPV6_ADD_MEMBERSHIP
+#define IPV6_ADD_MEMBERSHIP 20
+#undef IPV6_DROP_MEMBERSHIP
+#define IPV6_DROP_MEMBERSHIP 21
+#undef IPV6_MTU_DISCOVER
+#define IPV6_MTU_DISCOVER 23
+#undef IPV6_MTU
+#define IPV6_MTU 24
+#undef IPV6_RECVERR
+#define IPV6_RECVERR 25
+#undef IPV6_V6ONLY
+#define IPV6_V6ONLY 26
+#undef IPV6_RECVPKTINFO
+#define IPV6_RECVPKTINFO 49
+#undef IPV6_PKTINFO
+#define IPV6_PKTINFO 50
+#undef IPV6_RECVHOPLIMIT
+#define IPV6_RECVHOPLIMIT 51
+#undef IPV6_RECVHOPOPTS
+#define IPV6_RECVHOPOPTS 53
+#undef IPV6_RECVRTHDR
+#define IPV6_RECVRTHDR 56
+#undef IPV6_RECVDSTOPTS
+#define IPV6_RECVDSTOPTS 58
+#undef IPV6_RECVPATHMTU
+#define IPV6_RECVPATHMTU 60
+#undef IPV6_RECVTCLASS
+#define IPV6_RECVTCLASS 66
+#undef IPV6_TCLASS
+#define IPV6_TCLASS 67
+#undef IPV6_ADDR_PREFERENCES
+#define IPV6_ADDR_PREFERENCES 72
+#undef IPV6_RECVORIGDSTADDR
+#define IPV6_RECVORIGDSTADDR 74
+#undef IPV6_TRANSPARENT
+#define IPV6_TRANSPARENT 75
+#undef IPV6_FREEBIND
+#define IPV6_FREEBIND 78
+#else
+#include <linux/in6.h>
+#endif""",
+)
+replace_once(
+    source_dir,
     "linux-user/main.c",
     "#include <linux/binfmts.h>",
     "#ifdef CONFIG_LINUX\n#include <linux/binfmts.h>\n#endif",
