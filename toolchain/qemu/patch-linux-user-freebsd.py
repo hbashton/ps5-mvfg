@@ -103,6 +103,64 @@ replace_once(
 )
 replace_once(
     source_dir,
+    "linux-user/strace.c",
+    "#include <linux/netlink.h>",
+    """#ifdef CONFIG_FREEBSD
+/* Linux guest address-family and protocol values used by strace. */
+#undef AF_NETLINK
+#define AF_NETLINK 16
+#undef PF_NETLINK
+#define PF_NETLINK 16
+#undef NETLINK_ROUTE
+#define NETLINK_ROUTE 0
+#undef NETLINK_UNUSED
+#define NETLINK_UNUSED 1
+#undef NETLINK_USERSOCK
+#define NETLINK_USERSOCK 2
+#undef NETLINK_FIREWALL
+#define NETLINK_FIREWALL 3
+#undef NETLINK_SOCK_DIAG
+#define NETLINK_SOCK_DIAG 4
+#undef NETLINK_NFLOG
+#define NETLINK_NFLOG 5
+#undef NETLINK_XFRM
+#define NETLINK_XFRM 6
+#undef NETLINK_SELINUX
+#define NETLINK_SELINUX 7
+#undef NETLINK_ISCSI
+#define NETLINK_ISCSI 8
+#undef NETLINK_AUDIT
+#define NETLINK_AUDIT 9
+#undef NETLINK_FIB_LOOKUP
+#define NETLINK_FIB_LOOKUP 10
+#undef NETLINK_CONNECTOR
+#define NETLINK_CONNECTOR 11
+#undef NETLINK_NETFILTER
+#define NETLINK_NETFILTER 12
+#undef NETLINK_IP6_FW
+#define NETLINK_IP6_FW 13
+#undef NETLINK_DNRTMSG
+#define NETLINK_DNRTMSG 14
+#undef NETLINK_KOBJECT_UEVENT
+#define NETLINK_KOBJECT_UEVENT 15
+#undef NETLINK_GENERIC
+#define NETLINK_GENERIC 16
+#undef NETLINK_SCSITRANSPORT
+#define NETLINK_SCSITRANSPORT 18
+#undef NETLINK_ECRYPTFS
+#define NETLINK_ECRYPTFS 19
+#undef NETLINK_RDMA
+#define NETLINK_RDMA 20
+#undef NETLINK_CRYPTO
+#define NETLINK_CRYPTO 21
+#undef NETLINK_SMC
+#define NETLINK_SMC 22
+#else
+#include <linux/netlink.h>
+#endif""",
+)
+replace_once(
+    source_dir,
     "linux-user/main.c",
     "#include <linux/binfmts.h>",
     "#ifdef CONFIG_LINUX\n#include <linux/binfmts.h>\n#endif",
