@@ -184,8 +184,13 @@ jobs:
             write_status=0
             write_output="$(./qemu-x86_64 "$repo/compat-out/linux-user-write-smoke" 2>&1)" || write_status=$?
             printf 'Linux write smoke exit=%s output=%s\n' "$write_status" "$write_output"
-            if test "$write_status" -ne 0 || test "$write_output" != "qemu-linux-user-write-smoke-ok"; then
+            if test "$write_status" -ne 0 || test "$write_output" != "qemu-linux-user-data-write-ok"; then
               ./qemu-x86_64 -strace "$repo/compat-out/linux-user-write-smoke" || true
+              if command -v truss >/dev/null 2>&1; then
+                truss -f -o "$repo/compat-out/qemu-host-truss.log" \
+                  ./qemu-x86_64 "$repo/compat-out/linux-user-write-smoke" || true
+                tail -n 60 "$repo/compat-out/qemu-host-truss.log"
+              fi
               exit 1
             fi
             network_status=0
