@@ -166,7 +166,7 @@ jobs:
             smoke_expected="$(printf 'signal-handler-entered\nqemu-linux-user-smoke-ok')"
             printf 'Linux smoke exit=%s output=%s\n' "$smoke_status" "$smoke_output"
             if test "$smoke_status" -ne 0 || test "$smoke_output" != "$smoke_expected"; then
-              ./qemu-x86_64 -d signal -strace "$repo/compat-out/linux-user-smoke" || true
+              ./qemu-x86_64 -strace "$repo/compat-out/linux-user-smoke" || true
               exit 1
             fi
             network_status=0
