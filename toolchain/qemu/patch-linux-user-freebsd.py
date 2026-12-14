@@ -20,6 +20,12 @@ if len(sys.argv) != 2:
 source_dir = Path(sys.argv[1])
 replace_once(
     source_dir,
+    "linux-user/main.c",
+    "#include <linux/binfmts.h>",
+    "#ifdef CONFIG_LINUX\n#include <linux/binfmts.h>\n#endif",
+)
+replace_once(
+    source_dir,
     "configure",
     '        if [ "$host_os" = linux ]; then\n            linux_user=yes',
     '        if [ "$host_os" = linux ] || [ "$host_os" = freebsd ]; then\n            linux_user=yes',
