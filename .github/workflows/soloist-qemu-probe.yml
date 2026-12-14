@@ -27,7 +27,7 @@ jobs:
           mem: 8192
           cpu: 4
           prepare: |
-            pkg install -y git gmake meson ninja pkgconf glib python3
+            pkg install -y bash git gmake meson ninja pkgconf glib python3
           run: |
             set -eu
             repo="$PWD"
