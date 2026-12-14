@@ -242,7 +242,7 @@ jobs:
             repo_rev="$(git -C "$GITHUB_WORKSPACE" rev-parse HEAD)"
             echo "QEMU https://github.com/qemu/qemu.git $(git -C "$qemu_src" rev-parse HEAD)"
             echo 'PS5 compatibility reference https://github.com/ZiZc3/XPSemu.git eb2704be22792747adee08779bb6fb3a65f69a0c'
-            echo "GTA6-FM QEMU defaults and PS5 libc weak-symbol patches from revision $(git rev-parse HEAD)"
+            echo "GTA6-FM QEMU defaults and PS5 libc weak-symbol patches from revision $repo_rev"
             echo 'Meson https://github.com/mesonbuild/meson.git 187ef425f96b9ba091edce56e9491373c51b2a34 (1.5.2)'
             echo 'GLib https://github.com/GNOME/glib.git 41eca60845d3fc309af361f5e7f801ba339099aa'
             echo 'gvdb https://github.com/GNOME/gvdb.git 2b42fc75f09dbe1cd1057580b5782b08f2dcb400'
