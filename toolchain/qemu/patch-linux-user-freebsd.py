@@ -42,6 +42,10 @@ replace_once(
     "#include <sys/shm.h>\n",
     """#include <sys/shm.h>
 #ifdef CONFIG_FREEBSD
+/* Linux guest shmat flag; FreeBSD has no executable-attach equivalent. */
+#ifndef SHM_EXEC
+#define SHM_EXEC 0100000
+#endif
 /* Host mmap flags that Linux-user expects but FreeBSD does not name. */
 #ifndef MAP_TYPE
 #define MAP_TYPE (MAP_PRIVATE | MAP_SHARED)
@@ -519,4 +523,151 @@ static int qemu_freebsd_prctl(int option, ...)
 }
 #define prctl qemu_freebsd_prctl
 #endif""",
+)
+
+replace_once(
+    source_dir,
+    "linux-user/mmap.c",
+    '#include "target_mman.h"\n',
+    '#include "target_mman.h"\n#ifdef CONFIG_FREEBSD\n#ifndef TARGET_MADV_HWPOISON\n#define TARGET_MADV_HWPOISON 100\n#endif\n#endif\n',
+)
+replace_once(
+    source_dir,
+    "linux-user/mmap.c",
+    """abi_ulong target_shmat(CPUArchState *cpu_env, int shmid,
+                       abi_ulong shmaddr, int shmflg)
+{
+    CPUState *cpu = env_cpu(cpu_env);
+    struct shmid_ds shm_info;
+    int ret;
+    int h_pagesize;
+    int t_shmlba, h_shmlba, m_shmlba;
+    size_t t_len, h_len, m_len;
+
+    /* shmat pointers are always untagged */""",
+    """abi_ulong target_shmat(CPUArchState *cpu_env, int shmid,
+                       abi_ulong shmaddr, int shmflg)
+{
+    CPUState *cpu = env_cpu(cpu_env);
+    struct shmid_ds shm_info;
+    int ret;
+    int h_pagesize;
+    int t_shmlba, h_shmlba, m_shmlba;
+    size_t t_len, h_len, m_len;
+
+#ifdef CONFIG_FREEBSD
+    /* FreeBSD SHM_REMAP overlaps Linux SHM_RDONLY and SHM_RND bit values. */
+    return -TARGET_ENOSYS;
+#endif
+
+    /* shmat pointers are always untagged */""",
+)
+replace_once(
+    source_dir,
+    "linux-user/mmap.c",
+    """    /* Translate for some architectures which have different MADV_xxx values */
+    switch (advice) {
+    case TARGET_MADV_DONTNEED:      /* alpha */
+        advice = MADV_DONTNEED;
+        break;
+    case TARGET_MADV_WIPEONFORK:    /* parisc */
+        advice = MADV_WIPEONFORK;
+        break;
+    case TARGET_MADV_KEEPONFORK:    /* parisc */
+        advice = MADV_KEEPONFORK;
+        break;
+    /* all other MADV_xxx values are the same across architectures */
+    }""",
+    """    /* Translate guest advice only where the host syscall needs it. */
+    if (advice == TARGET_MADV_DONTNEED) {
+        advice = MADV_DONTNEED;
+    }""",
+)
+replace_once(
+    source_dir,
+    "linux-user/mmap.c",
+    """    switch (advice) {
+    case MADV_NORMAL:
+    case MADV_RANDOM:
+    case MADV_SEQUENTIAL:
+    case MADV_WILLNEED:
+    case MADV_DOFORK:
+    case MADV_FREE:
+    case MADV_COLD:
+    case MADV_PAGEOUT:
+        ret = 0; /* OK */
+        break;
+    case MADV_REMOVE:
+        ret = -TARGET_EOPNOTSUPP;
+        break;
+    case MADV_DONTDUMP:
+        page_set_flags(start, start + len - 1, PAGE_DONTDUMP, 0);
+        break;
+    case MADV_DODUMP:
+        page_set_flags(start, start + len - 1, 0, PAGE_DONTDUMP);
+        break;
+    case MADV_WIPEONFORK:
+    case MADV_KEEPONFORK:
+        ret = -TARGET_EINVAL;
+        /* fall through */
+    case MADV_DONTNEED:
+        if (page_check_range(start, len, PAGE_PASSTHROUGH)) {
+            ret = get_errno(madvise(g2h_untagged(start), len, advice));
+            if ((advice == MADV_DONTNEED) && (ret == 0)) {
+                page_reset_target_data(start, start + len - 1);
+            }
+        }
+        break;
+    case MADV_DONTFORK:
+    case MADV_HWPOISON:
+    case MADV_MERGEABLE:
+    case MADV_UNMERGEABLE:
+    case MADV_HUGEPAGE:
+    case MADV_NOHUGEPAGE:
+    case MADV_POPULATE_READ:
+    case MADV_POPULATE_WRITE:""",
+    """    switch (advice) {
+    case TARGET_MADV_NORMAL:
+    case TARGET_MADV_RANDOM:
+    case TARGET_MADV_SEQUENTIAL:
+    case TARGET_MADV_WILLNEED:
+    case TARGET_MADV_DOFORK:
+    case TARGET_MADV_FREE:
+    case TARGET_MADV_COLD:
+    case TARGET_MADV_PAGEOUT:
+        ret = 0; /* OK */
+        break;
+    case TARGET_MADV_REMOVE:
+        ret = -TARGET_EOPNOTSUPP;
+        break;
+    case TARGET_MADV_DONTDUMP:
+        page_set_flags(start, start + len - 1, PAGE_DONTDUMP, 0);
+        break;
+    case TARGET_MADV_DODUMP:
+        page_set_flags(start, start + len - 1, 0, PAGE_DONTDUMP);
+        break;
+    case TARGET_MADV_WIPEONFORK:
+    case TARGET_MADV_KEEPONFORK:
+        ret = -TARGET_EINVAL;
+#ifdef CONFIG_FREEBSD
+        break;
+#else
+        /* fall through */
+#endif
+    case MADV_DONTNEED:
+        if (page_check_range(start, len, PAGE_PASSTHROUGH)) {
+            ret = get_errno(madvise(g2h_untagged(start), len, advice));
+            if ((advice == MADV_DONTNEED) && (ret == 0)) {
+                page_reset_target_data(start, start + len - 1);
+            }
+        }
+        break;
+    case TARGET_MADV_DONTFORK:
+    case TARGET_MADV_HWPOISON:
+    case TARGET_MADV_MERGEABLE:
+    case TARGET_MADV_UNMERGEABLE:
+    case TARGET_MADV_HUGEPAGE:
+    case TARGET_MADV_NOHUGEPAGE:
+    case TARGET_MADV_POPULATE_READ:
+    case TARGET_MADV_POPULATE_WRITE:""",
 )

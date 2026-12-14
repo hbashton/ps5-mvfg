@@ -7,6 +7,7 @@ on:
     paths:
       - .github/workflows/soloist-qemu-probe.yml
       - toolchain/qemu/patch-linux-user-freebsd.py
+      - toolchain/qemu/linux-user-smoke.S
   workflow_dispatch:
 
 permissions:
@@ -19,6 +20,13 @@ jobs:
     steps:
       - name: Check out GTA6-FM sources
         uses: actions/checkout@v4
+
+      - name: Build minimal Linux guest smoke test
+        run: |
+          mkdir -p compat-out
+          as --64 -o compat-out/linux-user-smoke.o toolchain/qemu/linux-user-smoke.S
+          ld -m elf_x86_64 -static -e _start -o compat-out/linux-user-smoke compat-out/linux-user-smoke.o
+          file compat-out/linux-user-smoke
 
       - name: Build QEMU x86_64 Linux-user for FreeBSD
         uses: vmactions/freebsd-vm@v1.6.1
@@ -56,6 +64,8 @@ jobs:
               --disable-curses \
               --disable-werror
             gmake -j2 qemu-x86_64
+            smoke_output="$(./qemu-x86_64 "$repo/compat-out/linux-user-smoke")"
+            test "$smoke_output" = "qemu-linux-user-smoke-ok"
             mkdir -p "$repo/compat-out"
             cp qemu-x86_64 "$repo/compat-out/qemu-x86_64-freebsd"
 
