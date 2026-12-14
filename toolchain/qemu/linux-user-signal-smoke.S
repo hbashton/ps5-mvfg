@@ -22,6 +22,9 @@ resume_after_signal:
 
 sigill_handler:
     mov %dil, handler_seen(%rip)
+    /* Skip the faulting UD2 so rt_sigreturn resumes at the success check. */
+    lea resume_after_signal(%rip), %rax
+    mov %rax, 168(%rdx)       /* x86_64 ucontext.uc_mcontext.gregs[REG_RIP] */
     ret
 
 sigill_restorer:
@@ -38,7 +41,7 @@ fail:
 .align 8
 sigill_action:
     .quad sigill_handler
-    .quad 0x04000000            /* SA_RESTORER */
+    .quad 0x04000004            /* SA_RESTORER | SA_SIGINFO */
     .quad sigill_restorer
     .quad 0
 

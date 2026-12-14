@@ -164,6 +164,14 @@ static void shuffle_is_a_permutation_and_reshuffles() {
     assert(values.size() == first.size());
 }
 
+static void soloist_context_repeat_disables_track_repeat_first() {
+    constexpr auto commands = context_repeat_commands();
+    assert(std::strcmp(commands[0].name, "set_repeat_track") == 0);
+    assert(!commands[0].enabled);
+    assert(std::strcmp(commands[1].name, "set_repeat_context") == 0);
+    assert(commands[1].enabled);
+}
+
 static void expiry_and_disconnect_states_are_explicit() {
     assert(!token_expired(100, 101));
     assert(token_expired(101, 101));
@@ -282,6 +290,7 @@ int main() {
     connect_audio_route_and_pause_state();
     connect_queue_rejects_invalid_remote_indexes();
     shuffle_is_a_permutation_and_reshuffles();
+    soloist_context_repeat_disables_track_repeat_first();
     expiry_and_disconnect_states_are_explicit();
     pcm_readiness_requires_format_samples_and_open_game_gate();
     premium_policy_never_selects_free_fallbacks();

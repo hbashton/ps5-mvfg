@@ -13,6 +13,16 @@
 
 namespace gta6fm::spotify {
 
+struct BoolCommand {
+    const char *name;
+    bool enabled;
+};
+
+inline constexpr std::array<BoolCommand, 2> context_repeat_commands() noexcept {
+    /* Soloist represents repeat mode as independent track/context switches. */
+    return {{{"set_repeat_track", false}, {"set_repeat_context", true}}};
+}
+
 class PcmBlockRing {
 public:
     static constexpr std::uint32_t kSlots = 8;

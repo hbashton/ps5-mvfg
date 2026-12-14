@@ -1143,6 +1143,12 @@ private:
             send_json(connection, std::string(json, static_cast<std::size_t>(count)));
     }
 
+    void set_context_repeat(struct mg_connection *connection) {
+        for (const BoolCommand &command : context_repeat_commands())
+            (void)send_boolean_command(connection, command.name, "enabled",
+                                       command.enabled);
+    }
+
     void apply_transport(struct mg_connection *connection) {
         const bool policy_allows = desired_active_.load(std::memory_order_acquire) &&
             !desired_paused_.load(std::memory_order_acquire);
@@ -1190,7 +1196,7 @@ private:
             }
             ring_.set_active(false);
             ring_.flush();
-            (void)send_boolean_command(connection, "set_repeat_context", "enabled", true);
+            set_context_repeat(connection);
             (void)send_boolean_command(connection, "set_shuffle", "enabled", command.arg != 0);
             if (!send_context(connection, command.uri))
                 set_status(SPOTIFY_STATUS_ERROR, "Spotify context command could not be sent");
@@ -1216,7 +1222,7 @@ private:
                 state_.shuffle = command.arg ? 1u : 0u;
             }
             (void)send_boolean_command(connection, "set_shuffle", "enabled", command.arg != 0);
-            (void)send_boolean_command(connection, "set_repeat_context", "enabled", true);
+            set_context_repeat(connection);
             break;
         }
     }
@@ -1314,7 +1320,7 @@ private:
                        "Connected to Spotify Soloist · checking phone pairing");
             (void)send_command(connection, "get_auth_state");
             (void)send_command(connection, "get_state");
-            (void)send_boolean_command(connection, "set_repeat_context", "enabled", true);
+            set_context_repeat(connection);
 
             Clock::time_point last_transport = Clock::now();
             while (running_.load(std::memory_order_acquire) &&

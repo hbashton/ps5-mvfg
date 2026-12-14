@@ -75,7 +75,9 @@ restrict it to the console owner (`0600`). The provider rejects a symlink,
 non-regular file, or a file with group/world permissions. The key is read only
 when Soloist starts and is not compiled into the PS5 ELF or written to logs.
 Keep the `auth` directory private (`0700`); Soloist session and pairing state
-are stored separately under `auth/session`.
+are stored separately under `auth/session`. Spotify says Soloist builds expire
+after 90 days, so replace the official executable with a current build when it
+expires; keep the user API key and stored pairing session private.
 
 ## Provider behavior and limits
 
