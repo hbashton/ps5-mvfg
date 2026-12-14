@@ -791,8 +791,8 @@ replace_once(
     "linux-user/syscall.c",
     "#define winsize host_winsize",
     """#ifdef CONFIG_FREEBSD
-/* Establish FreeBSD's winsize header guard before the Linux UAPI renames it. */
-#include <sys/_winsize.h>
+/* Use FreeBSD's public tty header before Linux UAPI renames winsize. */
+#include <sys/ttycom.h>
 #endif
 #define winsize host_winsize""",
 )
