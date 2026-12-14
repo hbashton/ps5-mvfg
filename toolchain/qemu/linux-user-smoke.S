@@ -1,4 +1,4 @@
-/* Minimal static Linux x86_64 guest for QEMU's FreeBSD linux-user probe. */
+/* Static Linux x86_64 guest for QEMU's FreeBSD mmap/mremap probe. */
 .section .text
 .global _start
 .type _start,@function
@@ -105,25 +105,6 @@ _start:
     cmpb $0x5a, (%r13)
     jne fail
 
-    /* Exercise FreeBSD host context translation through a guest SIGILL. */
-    mov $13, %eax
-    mov $4, %edi
-    lea sigill_action(%rip), %rsi
-    xor %edx, %edx
-    mov $8, %r10d
-    syscall
-    cmp $-4095, %rax
-    jae fail
-    ud2
-
-sigill_handler:
-    cmp $4, %edi
-    jne bad_signal
-    mov $1, %eax
-    mov $2, %edi
-    lea handler_marker(%rip), %rsi
-    mov $handler_marker_len, %edx
-    syscall
     mov $1, %eax
     mov $1, %edi
     lea success(%rip), %rsi
@@ -133,19 +114,6 @@ sigill_handler:
     xor %edi, %edi
     syscall
 
-bad_signal:
-    mov $60, %eax
-    mov $2, %edi
-    syscall
-    mov $60, %eax
-    xor %edi, %edi
-    syscall
-
-sigill_restorer:
-    mov $15, %eax
-    syscall
-    ud2
-
 fail:
     mov $60, %eax
     mov $1, %edi
@@ -153,16 +121,5 @@ fail:
 
 .section .rodata
 success:
-    .ascii "qemu-linux-user-smoke-ok\n"
+    .ascii "qemu-linux-user-memory-smoke-ok\n"
 success_len = . - success
-handler_marker:
-    .ascii "signal-handler-entered\n"
-handler_marker_len = . - handler_marker
-
-.section .data
-.align 8
-sigill_action:
-    .quad sigill_handler
-    .quad 0x04000000         /* SA_RESTORER */
-    .quad sigill_restorer
-    .quad 0

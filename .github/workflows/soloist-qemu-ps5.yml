@@ -1,0 +1,123 @@
+name: Build PS5 QEMU Linux-user
+
+on:
+  push:
+    branches:
+      - codex/gta6fm-mvfg-v09-integration
+    paths:
+      - .github/workflows/soloist-qemu-ps5.yml
+      - toolchain/qemu/**
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  ps5-qemu-linux-user:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: Check out GTA6-FM sources
+        uses: actions/checkout@v4
+
+      - name: Install cross-build tools and Linux UAPI headers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y autoconf automake build-essential cmake git libtool meson ninja-build pkg-config python3 python3-pip unzip
+          mkdir -p "$RUNNER_TEMP/qemu-uapi"
+          cd "$RUNNER_TEMP/qemu-uapi"
+          apt-get download linux-libc-dev
+          dpkg-deb -x linux-libc-dev_*.deb .
+          test -f usr/include/linux/capability.h
+          test -f usr/include/x86_64-linux-gnu/asm/types.h
+
+      - name: Download and verify PS5 SDK v0.50
+        run: |
+          set -eu
+          archive="$RUNNER_TEMP/ps5-payload-sdk-v0.50.zip"
+          curl --fail --location --retry 3 \
+            https://github.com/ps5-payload-dev/sdk/releases/download/v0.50/ps5-payload-sdk.zip \
+            --output "$archive"
+          echo '2993a69e52fea04a32bf1753318fc60b3f918ab635bdf946870e7d1849557bb2  '"$archive" | sha256sum --check
+          mkdir -p "$RUNNER_TEMP/ps5-sdk"
+          unzip -q "$archive" -d "$RUNNER_TEMP/ps5-sdk"
+          test -x "$RUNNER_TEMP/ps5-sdk/ps5-payload-sdk/bin/prospero-clang"
+
+      - name: Fetch pinned PS5 compatibility reference
+        run: |
+          set -eu
+          git clone --filter=blob:none https://github.com/ZiZc3/XPSemu.git "$RUNNER_TEMP/xpsemu-reference"
+          git -C "$RUNNER_TEMP/xpsemu-reference" checkout eb2704be22792747adee08779bb6fb3a65f69a0c
+
+      - name: Build PS5 GLib compatibility dependencies
+        env:
+          PS5_PAYLOAD_SDK: ${{ runner.temp }}/ps5-sdk/ps5-payload-sdk
+        run: |
+          set -euo pipefail
+          bash "$RUNNER_TEMP/xpsemu-reference/ps5/deps/build-deps.sh" glib
+          test -f "$RUNNER_TEMP/xpsemu-reference/ps5/deps/prefix/lib/libglib-2.0.a"
+          test -f "$RUNNER_TEMP/xpsemu-reference/ps5/deps/prefix/lib/libps5compat.a"
+
+      - name: Cross-build QEMU x86_64 Linux-user for PS5
+        env:
+          PS5_PAYLOAD_SDK: ${{ runner.temp }}/ps5-sdk/ps5-payload-sdk
+        run: |
+          set -euo pipefail
+          qemu_src="$RUNNER_TEMP/qemu-linux-user"
+          sdk="$PS5_PAYLOAD_SDK"
+          prefix="$RUNNER_TEMP/xpsemu-reference/ps5/deps/prefix"
+          uapi="$RUNNER_TEMP/qemu-uapi/usr/include"
+          git clone --filter=blob:none https://github.com/qemu/qemu.git "$qemu_src"
+          git -C "$qemu_src" checkout 20c0565dea3cafee2ac9f1e9e28b4ee2b1df7746
+          python3 toolchain/qemu/patch-linux-user-freebsd.py "$qemu_src"
+          python3 toolchain/qemu/patch-linux-user-freebsd-signals.py "$qemu_src"
+          mkdir "$qemu_src/build"
+          cd "$qemu_src/build"
+          compat_flags='-Wl,--wrap=mmap -Wl,--wrap=munmap -Wl,--wrap=getcontext -Wl,--wrap=makecontext -Wl,--wrap=swapcontext'
+          for symbol in mkstemp isatty umask pathconf fnmatch getnameinfo gai_strerror gethostbyname fork vfork setsid chroot symlink link readlink setbuf strdup strndup asprintf vasprintf; do
+            compat_flags="$compat_flags -Wl,--defsym=$symbol=xemu_ps5_$symbol"
+          done
+          PKG_CONFIG_LIBDIR="$prefix/lib/pkgconfig:$prefix/libdata/pkgconfig" \
+          PKG_CONFIG_PATH= \
+          ../configure \
+            --cross-prefix="$sdk/bin/prospero-" \
+            --cc="$sdk/bin/prospero-clang" \
+            --host-cc=cc \
+            --target-list=x86_64-linux-user \
+            --enable-linux-user \
+            --disable-bsd-user \
+            --disable-system \
+            --disable-tools \
+            --disable-docs \
+            --disable-gtk \
+            --disable-sdl \
+            --disable-vnc \
+            --disable-curses \
+            --disable-werror \
+            --extra-cflags="-I$prefix/include -I$uapi -I$uapi/x86_64-linux-gnu" \
+            --extra-ldflags="-L$prefix/lib -lps5compat $compat_flags"
+          ninja -v qemu-x86_64 2>&1 | tee "$RUNNER_TEMP/qemu-ps5-build.log"
+          cp qemu-x86_64 "$RUNNER_TEMP/qemu-x86_64-ps5.elf"
+          readelf -h "$RUNNER_TEMP/qemu-x86_64-ps5.elf" | tee "$RUNNER_TEMP/qemu-ps5-elf-header.txt"
+          grep -F 'Class:                             ELF64' "$RUNNER_TEMP/qemu-ps5-elf-header.txt"
+          grep -F 'Machine:                           Advanced Micro Devices X86-64' "$RUNNER_TEMP/qemu-ps5-elf-header.txt"
+          readelf -d "$RUNNER_TEMP/qemu-x86_64-ps5.elf" > "$RUNNER_TEMP/qemu-ps5-elf-dynamic.txt"
+          {
+            echo "QEMU https://github.com/qemu/qemu.git $(git -C "$qemu_src" rev-parse HEAD)"
+            echo 'PS5 compatibility reference https://github.com/ZiZc3/XPSemu.git eb2704be22792747adee08779bb6fb3a65f69a0c'
+            echo 'PS5 SDK https://github.com/ps5-payload-dev/sdk/releases/tag/v0.50 sha256=2993a69e52fea04a32bf1753318fc60b3f918ab635bdf946870e7d1849557bb2'
+          } > "$RUNNER_TEMP/qemu-ps5-source-manifest.txt"
+          sha256sum "$RUNNER_TEMP/qemu-x86_64-ps5.elf" > "$RUNNER_TEMP/qemu-ps5-sha256.txt"
+
+      - name: Upload PS5 QEMU Linux-user ELF and build evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: soloist-qemu-ps5-${{ github.sha }}
+          if-no-files-found: error
+          path: |
+            ${{ runner.temp }}/qemu-x86_64-ps5.elf
+            ${{ runner.temp }}/qemu-ps5-elf-header.txt
+            ${{ runner.temp }}/qemu-ps5-elf-dynamic.txt
+            ${{ runner.temp }}/qemu-ps5-source-manifest.txt
+            ${{ runner.temp }}/qemu-ps5-sha256.txt
+            ${{ runner.temp }}/qemu-ps5-build.log

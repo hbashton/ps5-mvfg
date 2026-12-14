@@ -9,6 +9,7 @@ on:
       - toolchain/qemu/patch-linux-user-freebsd.py
       - toolchain/qemu/patch-linux-user-freebsd-signals.py
       - toolchain/qemu/linux-user-smoke.S
+      - toolchain/qemu/linux-user-signal-smoke.S
       - toolchain/qemu/linux-user-network-smoke.c
   workflow_dispatch:
 
@@ -98,6 +99,8 @@ jobs:
           mkdir -p compat-out
           as --64 -o compat-out/linux-user-smoke.o toolchain/qemu/linux-user-smoke.S
           ld -m elf_x86_64 -static -e _start -o compat-out/linux-user-smoke compat-out/linux-user-smoke.o
+          as --64 -o compat-out/linux-user-signal-smoke.o toolchain/qemu/linux-user-signal-smoke.S
+          ld -m elf_x86_64 -static -e _start -o compat-out/linux-user-signal-smoke compat-out/linux-user-signal-smoke.o
           gcc -O2 -static -pthread -lrt -Wall -Wextra -Werror \
             -o compat-out/linux-user-network-smoke \
             toolchain/qemu/linux-user-network-smoke.c
@@ -161,12 +164,18 @@ jobs:
               --disable-curses \
               --disable-werror
             gmake -j2 qemu-x86_64
-            smoke_status=0
-            smoke_output="$(./qemu-x86_64 "$repo/compat-out/linux-user-smoke" 2>&1)" || smoke_status=$?
-            smoke_expected="$(printf 'signal-handler-entered\nqemu-linux-user-smoke-ok')"
-            printf 'Linux smoke exit=%s output=%s\n' "$smoke_status" "$smoke_output"
-            if test "$smoke_status" -ne 0 || test "$smoke_output" != "$smoke_expected"; then
+            memory_status=0
+            memory_output="$(./qemu-x86_64 "$repo/compat-out/linux-user-smoke" 2>&1)" || memory_status=$?
+            printf 'Linux memory smoke exit=%s output=%s\n' "$memory_status" "$memory_output"
+            if test "$memory_status" -ne 0 || test "$memory_output" != "qemu-linux-user-memory-smoke-ok"; then
               ./qemu-x86_64 -strace "$repo/compat-out/linux-user-smoke" || true
+              exit 1
+            fi
+            signal_status=0
+            signal_output="$(./qemu-x86_64 "$repo/compat-out/linux-user-signal-smoke" 2>&1)" || signal_status=$?
+            printf 'Linux signal smoke exit=%s output=%s\n' "$signal_status" "$signal_output"
+            if test "$signal_status" -ne 0 || test "$signal_output" != "qemu-linux-user-signal-smoke-ok"; then
+              ./qemu-x86_64 -strace "$repo/compat-out/linux-user-signal-smoke" || true
               exit 1
             fi
             network_status=0
