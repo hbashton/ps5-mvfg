@@ -15,7 +15,7 @@ $(BUILD):
 	mkdir -p $@
 
 $(PLUGIN): pcm_gta6fm.c | $(BUILD)
-	$(CC) $(CFLAGS) -fPIC -shared $(ALSA_CFLAGS) -o $@ $< $(LDFLAGS) $(ALSA_LIBS) -pthread
+	$(CC) $(CFLAGS) -DPIC -fPIC -shared $(ALSA_CFLAGS) -o $@ $< $(LDFLAGS) $(ALSA_LIBS) -pthread
 
 $(TEST): ../tests/gta6fm_pcm_mock_test.c | $(BUILD)
 	$(CC) $(CFLAGS) $(ALSA_CFLAGS) -o $@ $< $(LDFLAGS) $(ALSA_LIBS) -pthread
