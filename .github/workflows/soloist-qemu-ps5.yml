@@ -233,10 +233,9 @@ jobs:
             --extra-cflags="-I$GITHUB_WORKSPACE/toolchain/qemu/ps5-compat -I$prefix/include -I$uapi -I$uapi/x86_64-linux-gnu" \
             --extra-ldflags="-L$prefix/lib -lps5compat $compat_flags"
           grep -E '^#define CONFIG_(FREEBSD|LINUX|BSD|POSIX|EPOLL)' config-host.h || true
-          "$sdk/bin/prospero-clang" -m64 -dM -E -x c /dev/null | grep -E '^#define (__FreeBSD__|__linux__)' || true
           test -f config-host.h
-          grep -Fq '#define CONFIG_FREEBSD 1' config-host.h
-          ! grep -Fq '#define CONFIG_LINUX 1' config-host.h
+          grep -Eq '^#define CONFIG_FREEBSD([[:space:]]|$)' config-host.h
+          ! grep -Eq '^#define CONFIG_LINUX([[:space:]]|$)' config-host.h
           grep -Fq 'QEMU_FREEBSD_RAW_SYSCALL_HOST_NUMBERS' ../linux-user/syscall.c
           grep -Fq 'QEMU_FREEBSD_SAFE_SYSCALL_HOST_NUMBERS' ../linux-user/syscall.c
           ninja -v qemu-x86_64 2>&1 | tee "$RUNNER_TEMP/qemu-ps5-build.log"
