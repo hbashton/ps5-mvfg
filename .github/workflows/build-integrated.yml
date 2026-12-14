@@ -44,6 +44,11 @@ jobs:
             CXXFLAGS="-std=c++17 -O2 -Wall -Wextra -Werror"
           native/gta6-fm/tests/spotify_core_test
 
+      - name: Build and test Soloist ALSA loopback adapter
+        run: |
+          sudo apt-get install --no-install-recommends -y libasound2-dev
+          make -C native/gta6-fm/spotify-daemon/alsa test
+
       - name: Prepare PS5 SDKs and native link tool
         run: |
           PS5_CLANG=/usr/lib/llvm-18/bin/clang \
@@ -61,5 +66,7 @@ jobs:
           if-no-files-found: error
           path: |
             native/gta6-fm/gta6fm.elf
+            native/gta6-fm/spotify-daemon/alsa/build/libasound_module_pcm_gta6fm.so
+            native/gta6-fm/spotify-daemon/alsa/asound.conf
             native/one/ps5-fg-tester.elf
             native/auto/ps5-fg-auto-tester.elf
