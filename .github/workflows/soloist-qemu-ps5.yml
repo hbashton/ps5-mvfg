@@ -51,6 +51,8 @@ jobs:
           set -eu
           git clone --filter=blob:none https://github.com/ZiZc3/XPSemu.git "$RUNNER_TEMP/xpsemu-reference"
           git -C "$RUNNER_TEMP/xpsemu-reference" checkout eb2704be22792747adee08779bb6fb3a65f69a0c
+          python3 toolchain/qemu/patch-xpsemu-libc-stubs.py \
+            "$RUNNER_TEMP/xpsemu-reference/ps5/compat/libc_stubs.c"
 
       - name: Build PS5 GLib compatibility dependencies
         env:
