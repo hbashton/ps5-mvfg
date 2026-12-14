@@ -24,6 +24,9 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y autoconf automake build-essential cmake git libtool meson ninja-build pkg-config python3 python3-pip unzip
+          python3 -m pip install --user --break-system-packages --no-deps \
+            git+https://github.com/mesonbuild/meson.git@187ef425f96b9ba091edce56e9491373c51b2a34
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
           mkdir -p "$RUNNER_TEMP/qemu-uapi"
           cd "$RUNNER_TEMP/qemu-uapi"
           apt-get download linux-libc-dev
@@ -54,6 +57,7 @@ jobs:
           PS5_PAYLOAD_SDK: ${{ runner.temp }}/ps5-sdk/ps5-payload-sdk
         run: |
           set -euo pipefail
+          test "$(meson --version)" = 1.5.2
           deps_src="$RUNNER_TEMP/xpsemu-reference/ps5/deps/src"
           mkdir -p "$deps_src"
           curl --fail --location --retry 3 \
@@ -122,6 +126,7 @@ jobs:
           {
             echo "QEMU https://github.com/qemu/qemu.git $(git -C "$qemu_src" rev-parse HEAD)"
             echo 'PS5 compatibility reference https://github.com/ZiZc3/XPSemu.git eb2704be22792747adee08779bb6fb3a65f69a0c'
+            echo 'Meson https://github.com/mesonbuild/meson.git 187ef425f96b9ba091edce56e9491373c51b2a34 (1.5.2)'
             echo 'GLib https://github.com/GNOME/glib.git 41eca60845d3fc309af361f5e7f801ba339099aa'
             echo 'libffi https://gitlab.freedesktop.org/gstreamer/meson-ports/libffi.git 83d0cfd00d7d37af4b4349511d29f1f0512621b3'
             echo 'zlib https://github.com/madler/zlib/tree/v1.3.1'
