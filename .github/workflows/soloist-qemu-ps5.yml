@@ -22,7 +22,10 @@ jobs:
 
       - name: Install cross-build tools and Linux UAPI headers
         run: |
-          sudo apt-get update
+          sudo apt-get \
+            -o Dir::Etc::sourceparts="-" \
+            -o Dir::Etc::sourcelist="/etc/apt/sources.list.d/ubuntu.sources" \
+            update
           sudo apt-get install -y autoconf automake build-essential cmake git libtool meson ninja-build pkg-config python3 python3-pip unzip
           python3 -m pip install --user --break-system-packages --no-deps \
             git+https://github.com/mesonbuild/meson.git@187ef425f96b9ba091edce56e9491373c51b2a34
