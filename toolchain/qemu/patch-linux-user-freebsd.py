@@ -60,3 +60,9 @@ replace_once(
     "#if defined(TARGET_X86_64) && \\\n    defined(CONFIG_USER_ONLY) && \\\n    defined(CONFIG_LINUX)\n",
     "#if defined(TARGET_X86_64) && \\\n    defined(CONFIG_USER_ONLY) && \\\n    (defined(CONFIG_LINUX) || defined(CONFIG_FREEBSD))\n",
 )
+replace_once(
+    source_dir,
+    "gdbstub/user-target.c",
+    "#ifdef CONFIG_LINUX\n#include \"linux-user/loader.h\"",
+    "#if defined(CONFIG_LINUX) || defined(CONFIG_FREEBSD)\n#include \"linux-user/loader.h\"",
+)
