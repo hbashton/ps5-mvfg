@@ -120,6 +120,34 @@ replace_once(
 )
 replace_once(
     source_dir,
+    "linux-user/fd-trans.c",
+    "#include <linux/netlink.h>",
+    """#ifdef CONFIG_LINUX
+#include <linux/netlink.h>
+#else
+struct nlmsghdr {
+    uint32_t nlmsg_len;
+    uint16_t nlmsg_type;
+    uint16_t nlmsg_flags;
+    uint32_t nlmsg_seq;
+    uint32_t nlmsg_pid;
+};
+struct nlmsgerr {
+    int error;
+    struct nlmsghdr msg;
+};
+#define NLMSG_ALIGNTO 4U
+#define NLMSG_ALIGN(len) (((len) + NLMSG_ALIGNTO - 1) & ~(NLMSG_ALIGNTO - 1))
+#define NLMSG_HDRLEN ((int)NLMSG_ALIGN(sizeof(struct nlmsghdr)))
+#define NLMSG_LENGTH(len) ((len) + NLMSG_HDRLEN)
+#define NLMSG_DATA(nlh) ((void *)(((char *)(nlh)) + NLMSG_HDRLEN))
+#define NLMSG_NOOP 0x1
+#define NLMSG_ERROR 0x2
+#define NLMSG_DONE 0x3
+#endif""",
+)
+replace_once(
+    source_dir,
     "linux-user/meson.build",
     "linux_user_ss.add(epoll_shim_dep)\nendif\n",
     "linux_user_ss.add(epoll_shim_dep)\n  linux_user_ss.add(inotify)\nendif\n",
