@@ -106,6 +106,9 @@ jobs:
           git clone --filter=blob:none https://github.com/jiixyj/epoll-shim.git "$shim_src"
           git -C "$shim_src" checkout 18159584bb3d17e601b9315a7398ace018251bdc
           test "$(git -C "$shim_src" rev-parse HEAD)" = 18159584bb3d17e601b9315a7398ace018251bdc
+          python3 toolchain/qemu/patch-epoll-shim-ps5.py "$shim_src/src/epollfd_ctx.c"
+          python3 toolchain/qemu/patch-epoll-shim-ps5.py "$shim_src/src/epollfd_ctx.c"
+          test "$(grep -Fc EPOLL_SHIM_HAVE_CAPSICUM "$shim_src/src/epollfd_ctx.c")" -eq 3
           cmake -S "$shim_src" -B "$shim_src/build-ps5" -G Ninja \
             -DCMAKE_TOOLCHAIN_FILE="$sdk/toolchain/prospero.cmake" \
             -DCMAKE_BUILD_TYPE=Release \
@@ -188,6 +191,7 @@ jobs:
             echo 'libffi https://gitlab.freedesktop.org/gstreamer/meson-ports/libffi.git 83d0cfd00d7d37af4b4349511d29f1f0512621b3'
             echo 'zlib https://github.com/madler/zlib/tree/v1.3.1'
             echo 'epoll-shim https://github.com/jiixyj/epoll-shim.git 18159584bb3d17e601b9315a7398ace018251bdc'
+            echo 'epoll-shim PS5 Capsicum feature-probe patch from GTA6-FM revision '"$(git rev-parse HEAD)"
             echo 'PS5 SDK https://github.com/ps5-payload-dev/sdk/releases/tag/v0.50 sha256=2993a69e52fea04a32bf1753318fc60b3f918ab635bdf946870e7d1849557bb2'
           } > "$RUNNER_TEMP/qemu-ps5-source-manifest.txt"
           sha256sum "$RUNNER_TEMP/qemu-x86_64-ps5.elf" > "$RUNNER_TEMP/qemu-ps5-sha256.txt"
