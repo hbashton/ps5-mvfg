@@ -58,6 +58,7 @@ jobs:
         run: |
           set -euo pipefail
           test "$(meson --version)" = 1.5.2
+          chmod +x "$RUNNER_TEMP/xpsemu-reference/ps5/pkg-config"
           deps_src="$RUNNER_TEMP/xpsemu-reference/ps5/deps/src"
           mkdir -p "$deps_src"
           curl --fail --location --retry 3 \
