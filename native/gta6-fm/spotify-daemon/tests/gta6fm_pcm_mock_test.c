@@ -197,11 +197,47 @@ int main(void)
 	while (!server.ready)
 		pthread_cond_wait(&server.condition, &server.lock);
 	pthread_mutex_unlock(&server.lock);
-	result = snd_pcm_set_params(pcm, SND_PCM_FORMAT_FLOAT_LE,
-				    SND_PCM_ACCESS_RW_INTERLEAVED,
-				    2, 44100, 0, 100000);
+	snd_pcm_hw_params_t *hardware = NULL;
+	snd_pcm_sw_params_t *software = NULL;
+	result = snd_pcm_hw_params_malloc(&hardware);
+	if (result >= 0)
+		result = snd_pcm_hw_params_any(pcm, hardware);
+	if (result >= 0)
+		result = snd_pcm_hw_params_set_access(pcm, hardware,
+						      SND_PCM_ACCESS_RW_INTERLEAVED);
+	if (result >= 0)
+		result = snd_pcm_hw_params_set_format(pcm, hardware,
+						      SND_PCM_FORMAT_FLOAT_LE);
+	if (result >= 0)
+		result = snd_pcm_hw_params_set_channels(pcm, hardware, 2);
+	if (result >= 0)
+		result = snd_pcm_hw_params_set_rate(pcm, hardware, 44100, 0);
+	if (result >= 0)
+		result = snd_pcm_hw_params(pcm, hardware);
+	if (hardware)
+		snd_pcm_hw_params_free(hardware);
 	if (result < 0) {
-		fprintf(stderr, "snd_pcm_set_params: %s\n", snd_strerror(result));
+		fprintf(stderr, "hardware negotiation: %s\n", snd_strerror(result));
+		snd_pcm_close(pcm);
+		close(server.listener);
+		(void)pthread_join(thread, NULL);
+		return 1;
+	}
+	result = snd_pcm_sw_params_malloc(&software);
+	if (result >= 0)
+		result = snd_pcm_sw_params_current(pcm, software);
+	if (result >= 0)
+		result = snd_pcm_sw_params_set_start_threshold(pcm, software, 1);
+	if (result >= 0)
+		result = snd_pcm_sw_params_set_avail_min(pcm, software, 1);
+	if (result >= 0)
+		result = snd_pcm_sw_params(pcm, software);
+	if (software)
+		snd_pcm_sw_params_free(software);
+	if (result >= 0)
+		result = snd_pcm_prepare(pcm);
+	if (result < 0) {
+		fprintf(stderr, "software setup: %s\n", snd_strerror(result));
 		snd_pcm_close(pcm);
 		close(server.listener);
 		(void)pthread_join(thread, NULL);
