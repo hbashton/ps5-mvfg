@@ -239,6 +239,7 @@ jobs:
           grep -F 'Machine:                           Advanced Micro Devices X86-64' "$RUNNER_TEMP/qemu-ps5-elf-header.txt"
           readelf -d "$RUNNER_TEMP/qemu-x86_64-ps5.elf" > "$RUNNER_TEMP/qemu-ps5-elf-dynamic.txt"
           {
+            repo_rev="$(git -C "$GITHUB_WORKSPACE" rev-parse HEAD)"
             echo "QEMU https://github.com/qemu/qemu.git $(git -C "$qemu_src" rev-parse HEAD)"
             echo 'PS5 compatibility reference https://github.com/ZiZc3/XPSemu.git eb2704be22792747adee08779bb6fb3a65f69a0c'
             echo "GTA6-FM QEMU defaults and PS5 libc weak-symbol patches from revision $(git rev-parse HEAD)"
@@ -248,15 +249,15 @@ jobs:
             echo 'libffi https://gitlab.freedesktop.org/gstreamer/meson-ports/libffi.git 83d0cfd00d7d37af4b4349511d29f1f0512621b3'
             echo 'zlib https://github.com/madler/zlib/tree/v1.3.1'
             echo 'epoll-shim https://github.com/jiixyj/epoll-shim.git 18159584bb3d17e601b9315a7398ace018251bdc'
-            echo 'epoll-shim PS5 Capsicum feature-probe patch from GTA6-FM revision '"$(git rev-parse HEAD)"
-            echo 'QEMU PS5 mmap-min-addr fallback from GTA6-FM revision '"$(git rev-parse HEAD)"
+            echo "epoll-shim PS5 Capsicum feature-probe patch from GTA6-FM revision $repo_rev"
+            echo "QEMU PS5 mmap-min-addr fallback from GTA6-FM revision $repo_rev"
             echo 'libinotify-kqueue https://github.com/libinotify-kqueue/libinotify-kqueue.git cc614f659a6a8ca3529328fe278bfc303c35cd5c (MIT)'
-            echo 'QEMU PS5 O_DSYNC to O_SYNC compatibility patch from GTA6-FM revision '"$(git rev-parse HEAD)"
-            echo 'QEMU PS5 netlink and SO_DOMAIN compatibility patches from GTA6-FM revision '"$(git rev-parse HEAD)"
-            echo 'QEMU PS5 memfd temporary-file fallback from GTA6-FM revision '"$(git rev-parse HEAD)"
-            echo 'QEMU PS5 dprintf, host-name syscall, and sigorset libc compatibility patch from GTA6-FM revision '"$(git rev-parse HEAD)"
-            echo 'QEMU PS5 CLOCK_BOOTTIME compatibility patch from GTA6-FM revision '"$(git rev-parse HEAD)"
-            echo 'QEMU PS5 endian.h to sys/endian.h compatibility shim from GTA6-FM revision '"$(git rev-parse HEAD)"
+            echo "QEMU PS5 O_DSYNC to O_SYNC compatibility patch from GTA6-FM revision $repo_rev"
+            echo "QEMU PS5 netlink and SO_DOMAIN compatibility patches from GTA6-FM revision $repo_rev"
+            echo "QEMU PS5 memfd temporary-file fallback from GTA6-FM revision $repo_rev"
+            echo "QEMU PS5 dprintf, host-name syscall, and sigorset libc compatibility patch from GTA6-FM revision $repo_rev"
+            echo "QEMU PS5 CLOCK_BOOTTIME compatibility patch from GTA6-FM revision $repo_rev"
+            echo "QEMU PS5 endian.h to sys/endian.h compatibility shim from GTA6-FM revision $repo_rev"
             echo 'PS5 librt.a alias: empty archive; POSIX realtime symbols resolve from libc'
             echo 'PS5 SDK https://github.com/ps5-payload-dev/sdk/releases/tag/v0.50 sha256=2993a69e52fea04a32bf1753318fc60b3f918ab635bdf946870e7d1849557bb2'
           } > "$RUNNER_TEMP/qemu-ps5-source-manifest.txt"
