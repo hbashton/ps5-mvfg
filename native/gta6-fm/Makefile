@@ -24,10 +24,7 @@ SPOTIFY_INCLUDES := \
 	-Ithird_party/cspot/cspot/bell/external/civetweb/include \
 	-Ithird_party/spot5-home \
 	-I.deps/spotify/mbedtls-$(MBEDTLS_VERSION)/include
-SPOTIFY_OBJECTS := $(SPOTIFY_BUILD)/spotify_provider.o \
-	$(SPOTIFY_BUILD)/spotify_pairing.o \
-	$(SPOTIFY_BUILD)/spot5_home.o \
-	$(SPOTIFY_BUILD)/mdns_helper_blob.o
+SPOTIFY_OBJECTS := $(SPOTIFY_BUILD)/spotify_soloist_provider.o
 
 .PHONY: spotify-deps
 spotify-deps: $(SPOTIFY_DEPS)
@@ -45,9 +42,9 @@ $(SPOTIFY_DEPS): build-spotify-deps.sh $(wildcard third_party/cspot/cspot/src/*.
 $(SPOTIFY_BUILD)/libcspot.a $(SPOTIFY_BUILD)/libmbedtls.a: $(SPOTIFY_DEPS)
 	@test -f $@
 
-$(SPOTIFY_BUILD)/spotify_provider.o: src/player/spotify_provider.cpp src/player/spotify_provider.h \
-		src/player/spotify_core.hpp src/player/spotify/spotify_pairing.hpp \
-		third_party/spot5-home/service/home.hpp $(SPOTIFY_DEPS)
+$(SPOTIFY_BUILD)/spotify_soloist_provider.o: src/player/spotify_soloist_provider.cpp \
+		src/player/spotify_provider.h src/player/spotify_core.hpp \
+		src/player/spotify/soloist_pcm_wire.hpp $(SPOTIFY_DEPS)
 	$(CXX) $(CXXFLAGS) $(SPOTIFY_INCLUDES) -Isrc/player/spotify -c $< -o $@
 
 $(SPOTIFY_BUILD)/spotify_pairing.o: src/player/spotify/spotify_pairing.cpp \

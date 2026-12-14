@@ -38,6 +38,12 @@ jobs:
             clang-18 lld-18 llvm-18 glslang-tools spirv-tools zlib1g-dev
           echo "/usr/lib/llvm-18/bin" >> "$GITHUB_PATH"
 
+      - name: Run Spotify provider host tests
+        run: |
+          make -C native/gta6-fm/tests CXX=clang++ \
+            CXXFLAGS="-std=c++17 -O2 -Wall -Wextra -Werror"
+          native/gta6-fm/tests/spotify_core_test
+
       - name: Prepare PS5 SDKs and native link tool
         run: |
           PS5_CLANG=/usr/lib/llvm-18/bin/clang \

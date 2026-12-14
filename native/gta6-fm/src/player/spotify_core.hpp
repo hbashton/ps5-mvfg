@@ -126,6 +126,98 @@ private:
     bool paused_ = true;
 };
 
+/* Tracks phone pause separately from game policy. Soloist reports state, but
+   does not correlate an event to the command that caused it. Keep system
+   pause/resume requests in flight until a matching playback state arrives so
+   a delayed pause acknowledgement cannot be mistaken for a phone pause. */
+class SoloistPauseState {
+public:
+    void reset() noexcept { state_.store(0, std::memory_order_release); }
+
+    void set_policy(bool allowed) noexcept {
+        update([=](std::uint32_t s) {
+            return allowed ? (s | kPolicyAllowed) : (s & ~kPolicyAllowed);
+        });
+    }
+
+    bool begin_system_pause(bool remote_playing) noexcept {
+        if (!remote_playing) return false;
+        std::uint32_t current = state_.load(std::memory_order_acquire);
+        for (;;) {
+            if ((current & kPolicyAllowed) ||
+                (current & (kSystemPausePending | kSystemForced)))
+                return false;
+            const std::uint32_t next = current | kSystemPausePending | kSystemForced;
+            if (state_.compare_exchange_weak(current, next,
+                    std::memory_order_acq_rel, std::memory_order_acquire))
+                return true;
+        }
+    }
+
+    bool resume_required() const noexcept {
+        const std::uint32_t s = state_.load(std::memory_order_acquire);
+        return (s & (kPolicyAllowed | kSystemForced)) ==
+                   (kPolicyAllowed | kSystemForced) &&
+               !(s & (kPhonePaused | kSystemResumePending));
+    }
+
+    void mark_resume_sent() noexcept {
+        update([](std::uint32_t s) { return s | kSystemResumePending; });
+    }
+
+    void remote_paused() noexcept {
+        update([](std::uint32_t s) {
+            if (s & (kSystemPausePending | kSystemForced | kSystemResumePending))
+                return (s & ~kSystemPausePending) | kSystemForced;
+            return s | kPhonePaused;
+        });
+    }
+
+    void remote_playing() noexcept {
+        update([](std::uint32_t s) {
+            return s & ~(kPhonePaused | kSystemPausePending | kSystemForced |
+                         kSystemResumePending);
+        });
+    }
+
+    void connection_lost() noexcept {
+        /* Keep the known pause origin across reconnect; the next state snapshot
+           will either confirm it or clear it. */
+        update([](std::uint32_t s) {
+            return s & ~(kSystemPausePending | kSystemResumePending);
+        });
+    }
+
+    bool phone_paused() const noexcept {
+        return (state_.load(std::memory_order_acquire) & kPhonePaused) != 0;
+    }
+
+    bool audio_allowed() const noexcept {
+        const std::uint32_t s = state_.load(std::memory_order_acquire);
+        return (s & kPolicyAllowed) && !(s & (kPhonePaused | kSystemForced));
+    }
+
+private:
+    static constexpr std::uint32_t kPolicyAllowed = 1u << 0;
+    static constexpr std::uint32_t kPhonePaused = 1u << 1;
+    static constexpr std::uint32_t kSystemPausePending = 1u << 2;
+    static constexpr std::uint32_t kSystemForced = 1u << 3;
+    static constexpr std::uint32_t kSystemResumePending = 1u << 4;
+
+    template <typename Update>
+    void update(Update &&fn) noexcept {
+        std::uint32_t current = state_.load(std::memory_order_acquire);
+        for (;;) {
+            const std::uint32_t next = fn(current);
+            if (state_.compare_exchange_weak(current, next,
+                    std::memory_order_acq_rel, std::memory_order_acquire))
+                return;
+        }
+    }
+
+    std::atomic<std::uint32_t> state_{0};
+};
+
 inline constexpr bool connect_output_allowed(bool source_active,
                                               bool game_paused) noexcept {
     return source_active && !game_paused;

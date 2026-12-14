@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "../src/player/spotify_core.hpp"
+#include "../src/player/spotify/soloist_pcm_wire.hpp"
 
 #include <array>
 #include <cassert>
 #include <cstdint>
 #include <cstring>
 #include <set>
+#include <vector>
 
 using namespace gta6fm::spotify;
 
@@ -87,6 +89,40 @@ static void pause_sources_remain_independent() {
     assert(!pause.paused());
 }
 
+static void soloist_delayed_system_pause_is_not_a_phone_pause() {
+    SoloistPauseState pause;
+    pause.set_policy(true);
+    assert(pause.audio_allowed());
+
+    pause.set_policy(false);
+    assert(pause.begin_system_pause(true));
+    assert(!pause.begin_system_pause(true));
+    pause.set_policy(true); // game resumes before Soloist acknowledges pause
+    assert(pause.resume_required());
+    pause.mark_resume_sent();
+    pause.remote_paused(); // delayed acknowledgement for our earlier pause
+    assert(!pause.phone_paused());
+    assert(!pause.audio_allowed());
+    assert(!pause.resume_required()); // only one play command is in flight
+    pause.remote_playing();
+    assert(pause.audio_allowed());
+}
+
+static void soloist_phone_pause_survives_game_resume() {
+    SoloistPauseState pause;
+    pause.set_policy(true);
+    pause.remote_paused();
+    assert(pause.phone_paused());
+    assert(!pause.audio_allowed());
+    pause.set_policy(false);
+    pause.set_policy(true);
+    assert(!pause.resume_required());
+    assert(!pause.audio_allowed());
+    pause.remote_playing();
+    assert(!pause.phone_paused());
+    assert(pause.audio_allowed());
+}
+
 static void connect_audio_route_and_pause_state() {
     assert(connect_output_allowed(true, false));
     assert(!connect_output_allowed(false, false));
@@ -133,17 +169,103 @@ static void premium_policy_never_selects_free_fallbacks() {
     assert(!is_premium_audio_candidate(kOgg320, kOgg96));
 }
 
+static std::vector<std::uint8_t> wire_frame(std::uint16_t type,
+                                             std::uint32_t sequence,
+                                             const std::uint8_t *payload,
+                                             std::uint32_t payload_bytes) {
+    std::vector<std::uint8_t> frame(16 + payload_bytes);
+    frame[0] = 'G'; frame[1] = '6'; frame[2] = 'S'; frame[3] = 'P';
+    frame[4] = 1; frame[5] = 0;
+    frame[6] = static_cast<std::uint8_t>(type);
+    frame[7] = static_cast<std::uint8_t>(type >> 8);
+    for (unsigned i = 0; i < 4; ++i) {
+        frame[8 + i] = static_cast<std::uint8_t>(payload_bytes >> (8 * i));
+        frame[12 + i] = static_cast<std::uint8_t>(sequence >> (8 * i));
+    }
+    if (payload_bytes) std::memcpy(frame.data() + 16, payload, payload_bytes);
+    return frame;
+}
+
+static void soloist_wire_handles_fragmented_format_and_pcm() {
+    SoloistPcmWireParser parser;
+    const std::uint8_t format[8] = {0x44, 0xac, 0, 0, 2, 0, 1, 0};
+    const std::uint8_t pcm[8] = {1, 0, 2, 0, 3, 0, 4, 0};
+    const auto f = wire_frame(1, 1, format, sizeof(format));
+    const auto a = wire_frame(2, 2, pcm, sizeof(pcm));
+    std::array<std::uint8_t, 8> received{};
+    std::size_t received_bytes = 0;
+    auto visit = [&](const SoloistPcmWireParser::Event &event) {
+        if (event.type == SoloistPcmWireParser::Type::Pcm) {
+            received_bytes = event.payload_bytes;
+            std::memcpy(received.data(), event.payload, event.payload_bytes);
+        }
+    };
+    assert(parser.feed(f.data(), 7, visit) == SoloistPcmWireParser::Status::Ok);
+    assert(parser.feed(f.data() + 7, f.size() - 7, visit) == SoloistPcmWireParser::Status::Ok);
+    assert(parser.feed(a.data(), 5, visit) == SoloistPcmWireParser::Status::Ok);
+    assert(parser.feed(a.data() + 5, a.size() - 5, visit) == SoloistPcmWireParser::Status::Ok);
+    assert(received_bytes == sizeof(pcm));
+    assert(std::memcmp(received.data(), pcm, sizeof(pcm)) == 0);
+}
+
+static void soloist_wire_rejects_oversized_or_unframed_audio() {
+    SoloistPcmWireParser parser;
+    const std::uint8_t audio[4] = {0, 0, 0, 0};
+    const auto audio_first = wire_frame(2, 1, audio, sizeof(audio));
+    auto ignored = [](const SoloistPcmWireParser::Event &) {};
+    assert(parser.feed(audio_first.data(), audio_first.size(), ignored) ==
+           SoloistPcmWireParser::Status::InvalidPayload);
+
+    parser.reset();
+    const auto format = wire_frame(1, 1, nullptr, 0);
+    assert(parser.feed(format.data(), format.size(), ignored) ==
+           SoloistPcmWireParser::Status::InvalidPayload);
+
+    parser.reset();
+    std::array<std::uint8_t, SoloistPcmWireParser::kHeaderBytes> header{};
+    header[0] = 'G'; header[1] = '6'; header[2] = 'S'; header[3] = 'P';
+    header[4] = 1; header[6] = 2;
+    const std::uint32_t oversized = static_cast<std::uint32_t>(
+        SoloistPcmWireParser::kMaxPayloadBytes + 4);
+    for (unsigned i = 0; i < 4; ++i) header[8 + i] = static_cast<std::uint8_t>(oversized >> (8 * i));
+    assert(parser.feed(header.data(), header.size(), ignored) ==
+           SoloistPcmWireParser::Status::PayloadTooLarge);
+}
+
+static void soloist_wire_rejects_duplicate_sequences_and_bad_audio_sizes() {
+    SoloistPcmWireParser parser;
+    const std::uint8_t format[8] = {0x44, 0xac, 0, 0, 2, 0, 1, 0};
+    const std::uint8_t odd_pcm[3] = {1, 0, 2};
+    const auto f = wire_frame(1, 10, format, sizeof(format));
+    const auto duplicate = wire_frame(5, 10, nullptr, 0);
+    const auto odd = wire_frame(2, 11, odd_pcm, sizeof(odd_pcm));
+    auto ignored = [](const SoloistPcmWireParser::Event &) {};
+    assert(parser.feed(f.data(), f.size(), ignored) == SoloistPcmWireParser::Status::Ok);
+    assert(parser.feed(duplicate.data(), duplicate.size(), ignored) ==
+           SoloistPcmWireParser::Status::InvalidSequence);
+
+    parser.reset();
+    assert(parser.feed(f.data(), f.size(), ignored) == SoloistPcmWireParser::Status::Ok);
+    assert(parser.feed(odd.data(), odd.size(), ignored) ==
+           SoloistPcmWireParser::Status::InvalidPayload);
+}
+
 int main() {
     source_switch_discards_old_pcm();
     flush_discards_a_partially_consumed_block();
     ring_wraps_without_losing_order();
     ring_accepts_unaligned_decoder_output();
     pause_sources_remain_independent();
+    soloist_delayed_system_pause_is_not_a_phone_pause();
+    soloist_phone_pause_survives_game_resume();
     connect_audio_route_and_pause_state();
     connect_queue_rejects_invalid_remote_indexes();
     shuffle_is_a_permutation_and_reshuffles();
     expiry_and_disconnect_states_are_explicit();
     premium_policy_never_selects_free_fallbacks();
+    soloist_wire_handles_fragmented_format_and_pcm();
+    soloist_wire_rejects_oversized_or_unframed_audio();
+    soloist_wire_rejects_duplicate_sequences_and_bad_audio_sizes();
 }
 #include "../src/player/spotify_core.hpp"
 // SPDX-License-Identifier: GPL-3.0-or-later
