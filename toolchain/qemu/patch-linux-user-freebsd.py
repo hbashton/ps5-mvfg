@@ -212,6 +212,16 @@ static int sysinfo(struct sysinfo *value)
 replace_once(
     source_dir,
     "linux-user/syscall.c",
+    "#include <sys/statfs.h>",
+    """#ifdef CONFIG_FREEBSD
+#include <sys/mount.h>
+#else
+#include <sys/statfs.h>
+#endif""",
+)
+replace_once(
+    source_dir,
+    "linux-user/syscall.c",
     "#include <sys/timex.h>",
     "#ifndef CONFIG_FREEBSD\n#include <sys/timex.h>\n#endif",
 )
