@@ -161,10 +161,20 @@ jobs:
               --disable-curses \
               --disable-werror
             gmake -j2 qemu-x86_64
-            smoke_output="$(./qemu-x86_64 "$repo/compat-out/linux-user-smoke")"
-            test "$smoke_output" = "qemu-linux-user-smoke-ok"
-            network_output="$(./qemu-x86_64 "$repo/compat-out/linux-user-network-smoke")"
-            test "$network_output" = "qemu-linux-user-network-smoke-ok"
+            smoke_status=0
+            smoke_output="$(./qemu-x86_64 "$repo/compat-out/linux-user-smoke" 2>&1)" || smoke_status=$?
+            printf 'Linux smoke exit=%s output=%s\n' "$smoke_status" "$smoke_output"
+            if test "$smoke_status" -ne 0 || test "$smoke_output" != "qemu-linux-user-smoke-ok"; then
+              ./qemu-x86_64 -strace "$repo/compat-out/linux-user-smoke" || true
+              exit 1
+            fi
+            network_status=0
+            network_output="$(./qemu-x86_64 "$repo/compat-out/linux-user-network-smoke" 2>&1)" || network_status=$?
+            printf 'Linux network smoke exit=%s output=%s\n' "$network_status" "$network_output"
+            if test "$network_status" -ne 0 || test "$network_output" != "qemu-linux-user-network-smoke-ok"; then
+              ./qemu-x86_64 -strace "$repo/compat-out/linux-user-network-smoke" || true
+              exit 1
+            fi
             mkdir -p "$repo/compat-out"
             cp qemu-x86_64 "$repo/compat-out/qemu-x86_64-freebsd"
             {

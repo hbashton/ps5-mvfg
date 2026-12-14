@@ -123,6 +123,21 @@ if len(sys.argv) != 2:
 source_dir = Path(sys.argv[1])
 replace_once(
     source_dir,
+    "configure",
+    'cross_compile="no"',
+    'cross_compile="${QEMU_CROSS_COMPILE-no}"',
+)
+replace_once(
+    source_dir,
+    "configure",
+    '  echo "[properties]" >> $cross',
+    '''  echo "[properties]" >> $cross
+  if test "$cross_compile" = "yes"; then
+    echo "needs_exe_wrapper = true" >> $cross
+  fi''',
+)
+replace_once(
+    source_dir,
     "linux-user/uname.c",
     "#ifdef _GNU_SOURCE\n  COPY_UTSNAME_FIELD(buf->domainname, uts_buf.domainname);\n#endif",
     """#ifdef _GNU_SOURCE
