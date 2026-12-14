@@ -956,7 +956,7 @@ private:
                 set_status(pcm_connected_.load(std::memory_order_acquire)
                                ? SPOTIFY_STATUS_READY : SPOTIFY_STATUS_CONNECTING,
                            pcm_connected_.load(std::memory_order_acquire)
-                               ? "Spotify Soloist active · Premium account required"
+                               ? "Spotify active · use a Premium account"
                                : "Spotify Soloist paired · waiting for its PCM bridge");
             } else {
                 ring_.set_active(false);
@@ -1320,7 +1320,7 @@ private:
         }
         if (connected && logged_in_.load(std::memory_order_acquire))
             set_status(SPOTIFY_STATUS_READY,
-                       "Spotify Soloist active · Premium account required");
+                       "Spotify active · use a Premium account");
         else if (!connected && logged_in_.load(std::memory_order_acquire))
             set_status(SPOTIFY_STATUS_CONNECTING,
                        "Spotify connected · waiting for Soloist PCM bridge");

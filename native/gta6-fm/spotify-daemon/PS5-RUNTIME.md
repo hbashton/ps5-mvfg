@@ -19,8 +19,13 @@ provider's bounded handoff ring and the existing game audio sink.
 
 This Connect setup uses phone pairing and a Spotify developer device API key;
 it is not the earlier browser OAuth/PKCE design. Spotify Premium and a
-Spotify for Developers account are required by the Soloist setup. GTA6-FM
-does not include the Soloist binary or the user-specific key.
+Spotify for Developers account are required to set up Soloist. Use a Premium
+account for the connected session as required by this project. Spotify's own
+Soloist documentation says Free accounts can also connect after setup, and its
+documented `auth_state` reports login/activity but not subscription tier. The
+provider therefore cannot technically reject a Free account; the Premium
+requirement is shown as a user policy, not a verified entitlement check.
+GTA6-FM does not include the Soloist binary or the user-specific key.
 
 ## Files on the console
 

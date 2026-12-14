@@ -101,6 +101,9 @@ jobs:
           sdk="$PS5_PAYLOAD_SDK"
           prefix="$RUNNER_TEMP/xpsemu-reference/ps5/deps/prefix"
           uapi="$RUNNER_TEMP/qemu-uapi/usr/include"
+          glib_version=$("$RUNNER_TEMP/xpsemu-reference/ps5/pkg-config" --modversion glib-2.0)
+          test -n "$glib_version"
+          echo "PS5 GLib pkg-config version: $glib_version"
           git clone --filter=blob:none https://github.com/qemu/qemu.git "$qemu_src"
           git -C "$qemu_src" checkout 20c0565dea3cafee2ac9f1e9e28b4ee2b1df7746
           python3 toolchain/qemu/patch-linux-user-freebsd.py "$qemu_src"
@@ -115,6 +118,7 @@ jobs:
           for symbol in mkstemp isatty umask pathconf fnmatch getnameinfo gai_strerror gethostbyname fork vfork setsid chroot symlink link readlink setbuf strdup strndup asprintf vasprintf; do
             compat_flags="$compat_flags -Wl,--defsym=$symbol=xemu_ps5_$symbol"
           done
+          PKG_CONFIG="$RUNNER_TEMP/xpsemu-reference/ps5/pkg-config" \
           PKG_CONFIG_LIBDIR="$prefix/lib/pkgconfig:$prefix/libdata/pkgconfig" \
           PKG_CONFIG_PATH= \
           ../configure \
