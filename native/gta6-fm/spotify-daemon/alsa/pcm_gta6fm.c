@@ -425,21 +425,6 @@ static snd_pcm_sframes_t pcm_transfer(snd_pcm_ioplug_t *io,
 	return (snd_pcm_sframes_t)copied;
 }
 
-static int pcm_hw_params(snd_pcm_ioplug_t *io, snd_pcm_hw_params_t *params)
-{
-	(void)io;
-	snd_pcm_format_t format;
-	unsigned int channels = 0;
-	unsigned int rate = 0;
-	int direction = 0;
-	if (snd_pcm_hw_params_get_format(params, &format) < 0 ||
-	    snd_pcm_hw_params_get_channels(params, &channels) < 0 ||
-	    snd_pcm_hw_params_get_rate(params, &rate, &direction) < 0 ||
-	    format != SND_PCM_FORMAT_S16_LE || channels != 2 || rate != 44100)
-		return -EINVAL;
-	return 0;
-}
-
 static int pcm_prepare(snd_pcm_ioplug_t *io)
 {
 	struct gta6fm_pcm *pcm = private_pcm(io);
@@ -563,7 +548,6 @@ static const snd_pcm_ioplug_callback_t callbacks = {
 	.pointer = pcm_pointer,
 	.transfer = pcm_transfer,
 	.close = pcm_close,
-	.hw_params = pcm_hw_params,
 	.prepare = pcm_prepare,
 	.drain = pcm_drain,
 	.pause = pcm_pause,
