@@ -148,7 +148,7 @@ jobs:
             mkdir "$qemu_src/build"
             cd "$qemu_src/build"
             ../configure \
-              --extra-cflags="-I$repo/compat-out/uapi/usr/include -I$repo/compat-out/uapi/usr/include/x86_64-linux-gnu" \
+              --extra-cflags="-I/usr/local/include -I$repo/compat-out/uapi/usr/include -I$repo/compat-out/uapi/usr/include/x86_64-linux-gnu" \
               --enable-linux-user \
               --target-list=x86_64-linux-user \
               --disable-system \
