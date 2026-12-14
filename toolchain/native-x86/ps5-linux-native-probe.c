@@ -8,8 +8,6 @@
  * from the public PS5 research in Kanfium/Warp at commit
  * 134573bc94e6986724996739477803d212ec5183.
  */
-#define _POSIX_C_SOURCE 200809L
-
 #include <errno.h>
 #include <signal.h>
 #include <stdbool.h>

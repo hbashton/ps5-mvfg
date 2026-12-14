@@ -8,7 +8,7 @@ mkdir -p "$(dirname -- "$out")"
 
 "$sdk/bin/prospero-clang" \
     -target x86_64-sie-ps5 \
-    -std=c11 -O2 -Wall -Wextra -Werror \
+    -O2 -Wall -Wextra -Werror \
     -o "$out" \
     "$repo/toolchain/native-x86/ps5-linux-native-probe.c" \
     -lkernel_sys -lpthread -lkernel
