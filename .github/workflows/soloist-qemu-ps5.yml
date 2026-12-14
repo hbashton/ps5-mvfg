@@ -95,6 +95,36 @@ jobs:
           test -f "$RUNNER_TEMP/xpsemu-reference/ps5/deps/prefix/lib/libglib-2.0.a"
           test -f "$RUNNER_TEMP/xpsemu-reference/ps5/deps/prefix/lib/libps5compat.a"
 
+      - name: Build pinned PS5 epoll-shim dependency
+        env:
+          PS5_PAYLOAD_SDK: ${{ runner.temp }}/ps5-sdk/ps5-payload-sdk
+        run: |
+          set -euo pipefail
+          shim_src="$RUNNER_TEMP/epoll-shim"
+          sdk="$PS5_PAYLOAD_SDK"
+          prefix="$RUNNER_TEMP/xpsemu-reference/ps5/deps/prefix"
+          git clone --filter=blob:none https://github.com/jiixyj/epoll-shim.git "$shim_src"
+          git -C "$shim_src" checkout 18159584bb3d17e601b9315a7398ace018251bdc
+          test "$(git -C "$shim_src" rev-parse HEAD)" = 18159584bb3d17e601b9315a7398ace018251bdc
+          cmake -S "$shim_src" -B "$shim_src/build-ps5" -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="$sdk/toolchain/prospero.cmake" \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX="$prefix" \
+            -DCMAKE_INSTALL_LIBDIR=lib \
+            -DCMAKE_INSTALL_PKGCONFIGDIR=lib/pkgconfig \
+            -DBUILD_SHARED_LIBS=OFF \
+            -DBUILD_TESTING=OFF
+          cmake --build "$shim_src/build-ps5" --parallel
+          cmake --install "$shim_src/build-ps5"
+          test -f "$prefix/lib/libepoll-shim.a"
+          test -f "$prefix/lib/pkgconfig/epoll-shim.pc"
+          PKG_CONFIG_LIBDIR="$prefix/lib/pkgconfig:$prefix/libdata/pkgconfig" \
+          PKG_CONFIG_PATH= \
+            "$RUNNER_TEMP/xpsemu-reference/ps5/pkg-config" --exists epoll-shim
+          PKG_CONFIG_LIBDIR="$prefix/lib/pkgconfig:$prefix/libdata/pkgconfig" \
+          PKG_CONFIG_PATH= \
+            "$RUNNER_TEMP/xpsemu-reference/ps5/pkg-config" --libs epoll-shim
+
       - name: Cross-build QEMU x86_64 Linux-user for PS5
         env:
           PS5_PAYLOAD_SDK: ${{ runner.temp }}/ps5-sdk/ps5-payload-sdk
@@ -156,6 +186,7 @@ jobs:
             echo 'gvdb https://github.com/GNOME/gvdb.git 2b42fc75f09dbe1cd1057580b5782b08f2dcb400'
             echo 'libffi https://gitlab.freedesktop.org/gstreamer/meson-ports/libffi.git 83d0cfd00d7d37af4b4349511d29f1f0512621b3'
             echo 'zlib https://github.com/madler/zlib/tree/v1.3.1'
+            echo 'epoll-shim https://github.com/jiixyj/epoll-shim.git 18159584bb3d17e601b9315a7398ace018251bdc'
             echo 'PS5 SDK https://github.com/ps5-payload-dev/sdk/releases/tag/v0.50 sha256=2993a69e52fea04a32bf1753318fc60b3f918ab635bdf946870e7d1849557bb2'
           } > "$RUNNER_TEMP/qemu-ps5-source-manifest.txt"
           sha256sum "$RUNNER_TEMP/qemu-x86_64-ps5.elf" > "$RUNNER_TEMP/qemu-ps5-sha256.txt"
