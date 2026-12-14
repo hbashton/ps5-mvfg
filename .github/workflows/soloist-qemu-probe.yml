@@ -31,6 +31,7 @@ jobs:
 
       - name: Stage Linux UAPI headers for FreeBSD host build
         run: |
+          sudo apt-get update
           apt-get download linux-libc-dev
           dpkg-deb -x linux-libc-dev_*.deb compat-out/uapi
           test -f compat-out/uapi/usr/include/linux/capability.h
