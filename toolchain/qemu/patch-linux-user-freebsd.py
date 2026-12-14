@@ -174,6 +174,79 @@ static int qemu_freebsd_swapoff(const char *path)
 )
 replace_once(
     source_dir,
+    "linux-user/syscall.c",
+    "#include <sys/sysinfo.h>",
+    """#ifdef CONFIG_FREEBSD
+#include <sys/sysctl.h>
+struct sysinfo {
+    long uptime;
+    unsigned long loads[3];
+    unsigned long totalram, freeram, sharedram, bufferram;
+    unsigned long totalswap, freeswap;
+    unsigned short procs, pad;
+    unsigned long totalhigh, freehigh;
+    unsigned int mem_unit;
+};
+static int sysinfo(struct sysinfo *value)
+{
+    unsigned long long physmem = 0;
+    unsigned int free_pages = 0;
+    struct timespec uptime = {0, 0};
+    size_t size = sizeof(physmem);
+    memset(value, 0, sizeof(*value));
+    (void)sysctlbyname("hw.physmem", &physmem, &size, NULL, 0);
+    size = sizeof(free_pages);
+    (void)sysctlbyname("vm.stats.vm.v_free_count", &free_pages, &size, NULL, 0);
+    (void)clock_gettime(CLOCK_MONOTONIC, &uptime);
+    value->uptime = uptime.tv_sec;
+    value->totalram = (unsigned long)physmem;
+    value->freeram = (unsigned long)free_pages * (unsigned long)getpagesize();
+    value->mem_unit = 1;
+    value->procs = 1;
+    return 0;
+}
+#else
+#include <sys/sysinfo.h>
+#endif""",
+)
+replace_once(
+    source_dir,
+    "linux-user/syscall.c",
+    "#include <sys/timex.h>",
+    "#ifndef CONFIG_FREEBSD\n#include <sys/timex.h>\n#endif",
+)
+replace_once(
+    source_dir,
+    "linux-user/syscall.c",
+    "#if defined(TARGET_NR_adjtimex) || \\\n    (defined(TARGET_NR_clock_adjtime) && defined(CONFIG_CLOCK_ADJTIME))",
+    "#if !defined(CONFIG_FREEBSD) && (defined(TARGET_NR_adjtimex) || \\\n    (defined(TARGET_NR_clock_adjtime) && defined(CONFIG_CLOCK_ADJTIME)))",
+)
+replace_once(
+    source_dir,
+    "linux-user/syscall.c",
+    "#if defined(TARGET_NR_clock_adjtime64) && defined(CONFIG_CLOCK_ADJTIME)\nstatic inline abi_long target_to_host_timex64",
+    "#if !defined(CONFIG_FREEBSD) && defined(TARGET_NR_clock_adjtime64) && defined(CONFIG_CLOCK_ADJTIME)\nstatic inline abi_long target_to_host_timex64",
+)
+replace_once(
+    source_dir,
+    "linux-user/syscall.c",
+    "#if defined(TARGET_NR_clock_adjtime64) && defined(CONFIG_CLOCK_ADJTIME)\n    case TARGET_NR_clock_adjtime64:",
+    "#if !defined(CONFIG_FREEBSD) && defined(TARGET_NR_clock_adjtime64) && defined(CONFIG_CLOCK_ADJTIME)\n    case TARGET_NR_clock_adjtime64:",
+)
+replace_once(
+    source_dir,
+    "linux-user/syscall.c",
+    "#if defined(TARGET_NR_clock_adjtime) && defined(CONFIG_CLOCK_ADJTIME)\n    case TARGET_NR_clock_adjtime:",
+    "#if !defined(CONFIG_FREEBSD) && defined(TARGET_NR_clock_adjtime) && defined(CONFIG_CLOCK_ADJTIME)\n    case TARGET_NR_clock_adjtime:",
+)
+replace_once(
+    source_dir,
+    "linux-user/syscall.c",
+    "#if defined(TARGET_NR_adjtimex)\n    case TARGET_NR_adjtimex:",
+    "#if defined(TARGET_NR_adjtimex) && !defined(CONFIG_FREEBSD)\n    case TARGET_NR_adjtimex:",
+)
+replace_once(
+    source_dir,
     "linux-user/strace.c",
     "#include <netinet/udp.h>",
     """#include <netinet/udp.h>

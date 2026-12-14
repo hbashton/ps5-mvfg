@@ -60,6 +60,7 @@ constexpr const char *kSpclient = "https://spclient.wg.spotify.com/";
 std::mutex g_cspot_error_mutex;
 std::map<std::string, bool> g_cspot_error_sites;
 std::atomic<bool> g_login5_invalid_credentials{false};
+std::atomic<bool> g_audio_key_denied{false};
 
 const char *login5_error_name(int code) noexcept {
     switch (code) {
@@ -88,6 +89,9 @@ public:
             login5_code = va_arg(args, int);
             va_end(args);
         }
+        if (filename.find("TrackQueue.cpp") != std::string::npos && format &&
+            std::strcmp(format, "Failed to get audio key") == 0)
+            g_audio_key_denied.store(true, std::memory_order_release);
         if (login5_code == 1)
             g_login5_invalid_credentials.store(true, std::memory_order_release);
         std::string site = filename + ":" + std::to_string(line);
@@ -260,6 +264,8 @@ public:
         try {
             if (running_.load(std::memory_order_acquire)) return 0;
             if (worker_.joinable()) worker_.join();
+            legacy_audio_unavailable_.store(false, std::memory_order_release);
+            g_audio_key_denied.store(false, std::memory_order_release);
             data_dir_ = dir && dir[0] ? dir : "/data/gta6-fm";
             logger_.store(logger, std::memory_order_release);
             generation_.fetch_add(1u, std::memory_order_acq_rel);
@@ -382,6 +388,9 @@ private:
     }
 
     void set_status(std::uint32_t status, const std::string &detail) {
+        if (legacy_audio_unavailable_.load(std::memory_order_acquire) &&
+            status != SPOTIFY_STATUS_ERROR)
+            return;
         std::lock_guard<std::mutex> guard(state_lock_);
         state_.status = status;
         copy_text(state_.detail, sizeof(state_.detail), detail);
@@ -1105,7 +1114,9 @@ private:
         if (remote_context_) {
             const bool source_active = running_.load(std::memory_order_acquire) &&
                 desired_active_.load(std::memory_order_acquire);
-            const bool should_output = connect_output_allowed(
+            const bool audio_available =
+                !legacy_audio_unavailable_.load(std::memory_order_acquire);
+            const bool should_output = audio_available && connect_output_allowed(
                 source_active, desired_paused_.load(std::memory_order_acquire));
             const bool dirty = transport_dirty_.exchange(false, std::memory_order_acq_rel);
             if (!transport_applied_ || dirty || transport_should_play_ != should_output) {
@@ -1123,10 +1134,11 @@ private:
                     ring_.flush();
                     const bool system_block = !source_active ||
                         desired_paused_.load(std::memory_order_acquire);
-                    if (system_block && remote_playback_started_.load(std::memory_order_acquire) &&
+                    if ((system_block || !audio_available) &&
+                        remote_playback_started_.load(std::memory_order_acquire) &&
                         !remote_paused_.load(std::memory_order_acquire)) {
                         handler_->setPause(true);
-                        system_forced_pause_ = true;
+                        system_forced_pause_ = system_block;
                     }
                 }
                 transport_should_play_ = should_output;
@@ -1140,7 +1152,8 @@ private:
         const bool should_play = !context_uri_.empty() &&
             running_.load(std::memory_order_acquire) &&
             desired_active_.load(std::memory_order_acquire) &&
-            !desired_paused_.load(std::memory_order_acquire) && !transport_blocked_;
+            !desired_paused_.load(std::memory_order_acquire) && !transport_blocked_ &&
+            !legacy_audio_unavailable_.load(std::memory_order_acquire);
         const bool dirty = transport_dirty_.exchange(false, std::memory_order_acq_rel);
         if (!transport_applied_ || dirty || transport_should_play_ != should_play) {
             if (should_play) ring_.flush();
@@ -1325,6 +1338,16 @@ private:
                 if (command.generation == generation_.load(std::memory_order_acquire))
                     process(command);
             }
+            if (g_audio_key_denied.exchange(false, std::memory_order_acq_rel)) {
+                legacy_audio_unavailable_.store(true, std::memory_order_release);
+                ring_.set_active(false);
+                ring_.flush();
+                if (handler_) handler_->setPause(true);
+                set_status(SPOTIFY_STATUS_ERROR,
+                    "Spotify denied this Connect client's audio key; use the official player");
+                set_playing(false, true);
+                log("Spotify diagnostic: Connect accepted but the legacy audio-key request was denied");
+            }
             apply_transport_state();
 
             if (pairing_) {
@@ -1397,6 +1420,7 @@ private:
     std::atomic<bool> remote_paused_{true};
     std::atomic<bool> remote_context_active_{true};
     std::atomic<bool> pcm_reported_{false};
+    std::atomic<bool> legacy_audio_unavailable_{false};
     CommandRing commands_;
     PcmBlockRing ring_;
     std::thread worker_;
