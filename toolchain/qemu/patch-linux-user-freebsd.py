@@ -38,6 +38,274 @@ replace_once(
 )
 replace_once(
     source_dir,
+    "linux-user/mmap.c",
+    "#include <sys/shm.h>\n",
+    """#include <sys/shm.h>
+#ifdef CONFIG_FREEBSD
+/* Host mmap flags that Linux-user expects but FreeBSD does not name. */
+#ifndef MAP_TYPE
+#define MAP_TYPE (MAP_PRIVATE | MAP_SHARED)
+#endif
+#ifndef MAP_FIXED_NOREPLACE
+#define MAP_FIXED_NOREPLACE (MAP_FIXED | MAP_EXCL)
+#endif
+#ifndef MAP_NORESERVE
+#define MAP_NORESERVE 0
+#endif
+#ifndef MREMAP_MAYMOVE
+#define MREMAP_MAYMOVE 1
+#endif
+#ifndef MREMAP_FIXED
+#define MREMAP_FIXED 2
+#endif
+#endif
+""",
+)
+replace_once(
+    source_dir,
+    "linux-user/mmap.c",
+    """    if (flags & MAP_ANONYMOUS) {
+        page_flags |= PAGE_ANON;
+    }""",
+    """    if (flags & MAP_ANONYMOUS) {
+        page_flags |= PAGE_ANON;
+    }
+#if defined(CONFIG_FREEBSD) && defined(TARGET_X86_64)
+    /* PAGE_TARGET_1 is unused by this x86_64 Linux-user target. */
+    if ((flags & MAP_TYPE) == MAP_SHARED) {
+        page_flags |= PAGE_TARGET_1;
+    }
+#endif""",
+)
+replace_once(
+    source_dir,
+    "linux-user/syscall.c",
+    """#ifndef MAP_SYNC
+#define MAP_SYNC 0
+#endif""",
+    """#ifdef CONFIG_FREEBSD
+#ifndef MAP_SHARED_VALIDATE
+#define MAP_SHARED_VALIDATE MAP_SHARED
+#endif
+#ifndef MAP_GROWSDOWN
+#define MAP_GROWSDOWN 0
+#endif
+#ifndef MAP_DENYWRITE
+#define MAP_DENYWRITE 0
+#endif
+#ifndef MAP_EXECUTABLE
+#define MAP_EXECUTABLE 0
+#endif
+#ifndef MAP_LOCKED
+#define MAP_LOCKED 0
+#endif
+#ifndef MAP_NORESERVE
+#define MAP_NORESERVE 0
+#endif
+#ifndef MAP_HUGETLB
+#define MAP_HUGETLB 0
+#endif
+#ifndef MAP_NONBLOCK
+#define MAP_NONBLOCK 0
+#endif
+#ifndef MAP_POPULATE
+#define MAP_POPULATE 0
+#endif
+#ifndef MAP_FIXED_NOREPLACE
+#define MAP_FIXED_NOREPLACE (MAP_FIXED | MAP_EXCL)
+#endif
+#endif
+#ifndef MAP_SYNC
+#define MAP_SYNC 0
+#endif""",
+)
+replace_once(
+    source_dir,
+    "linux-user/mmap.c",
+    """abi_long target_mremap(abi_ulong old_addr, abi_ulong old_size,
+                       abi_ulong new_size, unsigned long flags,
+                       abi_ulong new_addr)""",
+    """#ifdef CONFIG_FREEBSD
+/*
+ * FreeBSD has no host mremap(). Support QEMU's common private-anonymous
+ * mapping cases with mmap/copy/unmap. Shared and file-backed mappings are
+ * rejected rather than silently changing their backing semantics.
+ */
+static abi_long target_mremap_freebsd(abi_ulong old_addr, abi_ulong old_size,
+                                      abi_ulong new_size, unsigned long flags,
+                                      abi_ulong new_addr)
+{
+    abi_ulong old_len, new_len, end;
+    int page_flags, prot, dontdump;
+    abi_long ret;
+
+    if ((flags & ~(MREMAP_MAYMOVE | MREMAP_FIXED)) || new_size == 0 ||
+        old_size == 0 || (old_addr & ~TARGET_PAGE_MASK)) {
+        errno = old_size == 0 ? ENOSYS : EINVAL;
+        return -1;
+    }
+    if ((flags & MREMAP_FIXED) && !(flags & MREMAP_MAYMOVE)) {
+        errno = EINVAL;
+        return -1;
+    }
+
+    old_len = TARGET_PAGE_ALIGN(old_size);
+    new_len = TARGET_PAGE_ALIGN(new_size);
+    if (old_len < old_size || new_len < new_size ||
+        !guest_range_valid_untagged(old_addr, old_len)) {
+        errno = EINVAL;
+        return -1;
+    }
+    end = old_addr + old_len;
+    if (end < old_addr) {
+        errno = EINVAL;
+        return -1;
+    }
+
+    mmap_lock();
+    if (!page_check_range(old_addr, old_len, PAGE_VALID | PAGE_ANON)) {
+        errno = ENOSYS;
+        goto fail;
+    }
+    page_flags = page_get_flags(old_addr);
+    prot = page_flags & PAGE_RWX;
+    dontdump = page_flags & PAGE_DONTDUMP;
+    for (abi_ulong addr = old_addr; addr < end; addr += TARGET_PAGE_SIZE) {
+        int current = page_get_flags(addr);
+        if ((current & PAGE_RWX) != prot ||
+            (current & PAGE_DONTDUMP) != dontdump ||
+            (current & PAGE_TARGET_1)) {
+            errno = ENOSYS;
+            goto fail;
+        }
+    }
+
+    if (new_len == old_len && !(flags & MREMAP_FIXED)) {
+        mmap_unlock();
+        return old_addr;
+    }
+    if (new_len < old_len && !(flags & MREMAP_FIXED)) {
+        ret = target_munmap(old_addr + new_len, old_len - new_len);
+        if (ret != 0) {
+            goto fail;
+        }
+        mmap_unlock();
+        return old_addr;
+    }
+
+    if (!(flags & MREMAP_FIXED) &&
+        guest_range_valid_untagged(old_addr, new_len) &&
+        page_check_range_empty(end, end + new_len - old_len - 1)) {
+        ret = target_mmap(end, new_len - old_len, prot,
+                          MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE,
+                          -1, 0);
+        if (ret != -1) {
+            if (dontdump) {
+                page_set_flags(end, end + new_len - old_len - 1,
+                               PAGE_DONTDUMP, 0);
+            }
+            mmap_unlock();
+            return old_addr;
+        }
+    }
+    if (!(flags & MREMAP_MAYMOVE)) {
+        errno = ENOMEM;
+        goto fail;
+    }
+
+    if (flags & MREMAP_FIXED) {
+        if ((new_addr & ~TARGET_PAGE_MASK) ||
+            !guest_range_valid_untagged(new_addr, new_len) ||
+            (new_addr < end && old_addr < new_addr + new_len)) {
+            errno = EINVAL;
+            goto fail;
+        }
+    } else {
+        new_addr = mmap_find_vma(0, new_len, TARGET_PAGE_SIZE);
+        if (new_addr == (abi_ulong)-1) {
+            errno = ENOMEM;
+            goto fail;
+        }
+    }
+
+    if (!(prot & PROT_READ)) {
+        if (!(flags & MREMAP_FIXED)) {
+            mmap_reserve_or_unmap(new_addr, new_len);
+        }
+        errno = ENOSYS;
+        goto fail;
+    }
+    ret = target_mmap(new_addr, new_len, PROT_READ | PROT_WRITE,
+                      MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+    if (ret == -1) {
+        if (!(flags & MREMAP_FIXED)) {
+            mmap_reserve_or_unmap(new_addr, new_len);
+        }
+        goto fail;
+    }
+
+    memcpy(g2h_untagged(new_addr), g2h_untagged(old_addr),
+           MIN(old_len, new_len));
+    ret = target_mprotect(new_addr, new_len, prot);
+    if (ret < 0) {
+        target_munmap(new_addr, new_len);
+        goto fail;
+    }
+    if (dontdump) {
+        page_set_flags(new_addr, new_addr + new_len - 1, PAGE_DONTDUMP, 0);
+    }
+    ret = target_munmap(old_addr, old_len);
+    if (ret != 0) {
+        target_munmap(new_addr, new_len);
+        goto fail;
+    }
+    mmap_unlock();
+    return new_addr;
+
+fail:
+    mmap_unlock();
+    return -1;
+}
+#endif
+
+abi_long target_mremap(abi_ulong old_addr, abi_ulong old_size,
+                       abi_ulong new_size, unsigned long flags,
+                       abi_ulong new_addr)""",
+)
+replace_once(
+    source_dir,
+    "linux-user/mmap.c",
+    """abi_long target_mremap(abi_ulong old_addr, abi_ulong old_size,
+                       abi_ulong new_size, unsigned long flags,
+                       abi_ulong new_addr)
+{
+    int prot;""",
+    """abi_long target_mremap(abi_ulong old_addr, abi_ulong old_size,
+                       abi_ulong new_size, unsigned long flags,
+                       abi_ulong new_addr)
+{
+#ifdef CONFIG_FREEBSD
+    return target_mremap_freebsd(old_addr, old_size, new_size, flags, new_addr);
+#else
+    int prot;""",
+)
+replace_once(
+    source_dir,
+    "linux-user/mmap.c",
+    """    mmap_unlock();
+    return new_addr;
+}
+
+abi_long target_madvise""",
+    """    mmap_unlock();
+    return new_addr;
+#endif
+}
+
+abi_long target_madvise""",
+)
+replace_once(
+    source_dir,
     "configure",
     '        if [ "$host_os" = linux ]; then\n            linux_user=yes',
     '        if [ "$host_os" = linux ] || [ "$host_os" = freebsd ]; then\n            linux_user=yes',
