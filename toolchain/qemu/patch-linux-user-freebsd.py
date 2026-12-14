@@ -2,6 +2,7 @@
 """Apply version-checked QEMU Linux-user portability changes for FreeBSD."""
 
 from pathlib import Path
+import re
 import sys
 
 
@@ -218,6 +219,34 @@ replace_once(
 #else
 #include <sys/statfs.h>
 #endif""",
+)
+replace_once(
+    source_dir,
+    "linux-user/syscall.c",
+    "#define winsize host_winsize",
+    """#ifdef CONFIG_FREEBSD
+/* Establish FreeBSD's winsize header guard before the Linux UAPI renames it. */
+#include <sys/_winsize.h>
+#endif
+#define winsize host_winsize""",
+)
+replace_once(
+    source_dir,
+    "linux-user/syscall.c",
+    "_syscall4(int, reboot, int, magic1, int, magic2, unsigned int, cmd,",
+    """#ifdef CONFIG_FREEBSD
+#define reboot qemu_guest_reboot
+#endif
+_syscall4(int, reboot, int, magic1, int, magic2, unsigned int, cmd,""",
+)
+replace_once(
+    source_dir,
+    "linux-user/syscall.c",
+    "_syscall5(int, kcmp, pid_t, pid1, pid_t, pid2, int, type,",
+    """#ifdef CONFIG_FREEBSD
+#define kcmp qemu_guest_kcmp
+#endif
+_syscall5(int, kcmp, pid_t, pid1, pid_t, pid2, int, type,""",
 )
 replace_once(
     source_dir,
@@ -1323,3 +1352,30 @@ replace_once(
     case TARGET_MADV_POPULATE_READ:
     case TARGET_MADV_POPULATE_WRITE:""",
 )
+
+
+def guard_errno_entries(root: Path) -> None:
+    """Skip errno names the FreeBSD host libc does not expose."""
+    path = root / "linux-user/errnos.c.inc"
+    source = path.read_text(encoding="utf-8")
+    marker = "/* QEMU_FREEBSD_ERRNO_GUARDS */"
+    if marker in source:
+        raise SystemExit("FreeBSD errno guards already applied")
+
+    lines = []
+    guarded = 0
+    for line in source.splitlines():
+        match = re.fullmatch(r"E\(([A-Z0-9_]+)\)", line)
+        if match:
+            lines.extend((f"#ifdef {match.group(1)}", line, "#endif"))
+            guarded += 1
+        else:
+            lines.append(line)
+
+    if guarded < 60:
+        raise SystemExit(f"unexpected errno table shape: guarded {guarded} entries")
+    path.write_text(marker + "\n" + "\n".join(lines) + "\n",
+                    encoding="utf-8", newline="\n")
+
+
+guard_errno_entries(source_dir)
