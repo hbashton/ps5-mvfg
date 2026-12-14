@@ -54,3 +54,9 @@ replace_once(
     "abi_uint __unused[2];",
     "abi_uint unused_padding[2];",
 )
+replace_once(
+    source_dir,
+    "target/i386/cpu.h",
+    "#if defined(TARGET_X86_64) && \\\n    defined(CONFIG_USER_ONLY) && \\\n    defined(CONFIG_LINUX)\n",
+    "#if defined(TARGET_X86_64) && \\\n    defined(CONFIG_USER_ONLY) && \\\n    (defined(CONFIG_LINUX) || defined(CONFIG_FREEBSD))\n",
+)
