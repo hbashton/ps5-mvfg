@@ -21,9 +21,94 @@ source_dir = Path(sys.argv[1])
 replace_once(
     source_dir,
     "linux-user/strace.c",
+    "#include <netinet/udp.h>",
+    """#include <netinet/udp.h>
+#ifdef CONFIG_FREEBSD
+/* Linux guest ABI values used by this syscall trace formatter. */
+#undef MSG_OOB
+#define MSG_OOB 0x0001
+#undef MSG_PEEK
+#define MSG_PEEK 0x0002
+#undef MSG_DONTROUTE
+#define MSG_DONTROUTE 0x0004
+#undef MSG_CTRUNC
+#define MSG_CTRUNC 0x0008
+#undef MSG_TRUNC
+#define MSG_TRUNC 0x0020
+#undef MSG_DONTWAIT
+#define MSG_DONTWAIT 0x0040
+#undef MSG_EOR
+#define MSG_EOR 0x0080
+#undef MSG_WAITALL
+#define MSG_WAITALL 0x0100
+#undef MSG_CONFIRM
+#define MSG_CONFIRM 0x0800
+#undef MSG_ERRQUEUE
+#define MSG_ERRQUEUE 0x2000
+#undef MSG_NOSIGNAL
+#define MSG_NOSIGNAL 0x4000
+#undef MSG_MORE
+#define MSG_MORE 0x8000
+#undef MSG_CMSG_CLOEXEC
+#define MSG_CMSG_CLOEXEC 0x40000000
+#undef MSG_STAT
+#define MSG_STAT 11
+#undef MSG_INFO
+#define MSG_INFO 12
+#undef MS_RDONLY
+#define MS_RDONLY 1
+#undef MS_NOSUID
+#define MS_NOSUID 2
+#undef MS_NODEV
+#define MS_NODEV 4
+#undef MS_NOEXEC
+#define MS_NOEXEC 8
+#undef MS_SYNCHRONOUS
+#define MS_SYNCHRONOUS 16
+#undef MS_REMOUNT
+#define MS_REMOUNT 32
+#undef MS_MANDLOCK
+#define MS_MANDLOCK 64
+#undef MS_DIRSYNC
+#define MS_DIRSYNC 128
+#undef MS_NOATIME
+#define MS_NOATIME 1024
+#undef MS_NODIRATIME
+#define MS_NODIRATIME 2048
+#undef MS_BIND
+#define MS_BIND 4096
+#undef MS_MOVE
+#define MS_MOVE 8192
+#undef MS_RELATIME
+#define MS_RELATIME (1U << 21)
+#undef SHM_RDONLY
+#define SHM_RDONLY 010000
+#undef SHM_RND
+#define SHM_RND 020000
+#undef SHM_REMAP
+#define SHM_REMAP 040000
+#undef SHM_EXEC
+#define SHM_EXEC 0100000
+#undef SHM_LOCK
+#define SHM_LOCK 11
+#undef SHM_UNLOCK
+#define SHM_UNLOCK 12
+#undef SHM_STAT
+#define SHM_STAT 13
+#undef SHM_INFO
+#define SHM_INFO 14
+#endif""",
+)
+replace_once(
+    source_dir,
+    "linux-user/strace.c",
     "#include <linux/if_packet.h>",
     """#ifdef CONFIG_FREEBSD
 /* Linux packet-type values are part of the guest sockaddr_ll ABI. */
+#undef AF_PACKET
+#define AF_PACKET 17
+#undef PF_PACKET
+#define PF_PACKET 17
 #define PACKET_HOST 0
 #define PACKET_BROADCAST 1
 #define PACKET_MULTICAST 2
@@ -461,31 +546,13 @@ replace_once(
     "  if target.endswith('linux-user')\n    if host_os != 'linux'\n",
     "  if target.endswith('linux-user')\n    if host_os not in ['linux', 'freebsd']\n",
 )
+# Keep QEMU's upstream poll-based event loop on FreeBSD; CONFIG_EPOLL is Linux-only.
 replace_once(
     source_dir,
     "meson.build",
     "config_host_data.set('CONFIG_EPOLL', host_os == 'linux')",
-    """epoll_shim_dep = not_found
-if host_os == 'freebsd'
-  epoll_shim_dep = dependency('epoll-shim', required: true)
-endif
-config_host_data.set('CONFIG_EPOLL', host_os in ['linux', 'freebsd'])""",
-)
-replace_once(
-    source_dir,
-    "meson.build",
-    """config_host_data.set('CONFIG_SIGNALFD', cc.links(osdep_prefix + '''
-  #include <sys/signalfd.h>
-  int main(void) { return signalfd(-1, NULL, SFD_CLOEXEC); }'''))""",
-    """if host_os == 'freebsd'
-  config_host_data.set('CONFIG_SIGNALFD', cc.links(osdep_prefix + '''
-  #include <sys/signalfd.h>
-  int main(void) { return signalfd(-1, NULL, SFD_CLOEXEC); }''', dependencies: [epoll_shim_dep]))
-else
-  config_host_data.set('CONFIG_SIGNALFD', cc.links(osdep_prefix + '''
-  #include <sys/signalfd.h>
-  int main(void) { return signalfd(-1, NULL, SFD_CLOEXEC); }'''))
-endif""",
+    """epoll_shim_dep = dependency('epoll-shim', required: host_os == 'freebsd')
+config_host_data.set('CONFIG_EPOLL', host_os == 'linux')""",
 )
 replace_once(
     source_dir,
@@ -527,7 +594,7 @@ replace_once(
     source_dir,
     "linux-user/meson.build",
     "linux_user_ss.add(rt)\n",
-    "linux_user_ss.add(rt)\nif host_os == 'freebsd'\n  linux_user_ss.add(epoll_shim_dep)\nendif\n",
+    "linux_user_ss.add(rt)\nif host_os == 'freebsd'\n  linux_user_ss.add(epoll_shim_dep)\n  if inotify.found()\n    linux_user_ss.add(inotify)\n  endif\nendif\n",
 )
 replace_once(
     source_dir,
@@ -548,6 +615,12 @@ replace_once(
 #define AUDIT_FIRST_USER_MSG2 2100
 #define AUDIT_LAST_USER_MSG2 2999
 #endif""",
+)
+replace_once(
+    source_dir,
+    "meson.build",
+    "util_ss = ss.source_set()\n",
+    "util_ss = ss.source_set()\nif host_os == 'freebsd'\n  util_ss.add(epoll_shim_dep)\nendif\n",
 )
 replace_once(
     source_dir,
@@ -576,18 +649,6 @@ struct nlmsgerr {
 #define NLMSG_ERROR 0x2
 #define NLMSG_DONE 0x3
 #endif""",
-)
-replace_once(
-    source_dir,
-    "linux-user/meson.build",
-    "linux_user_ss.add(epoll_shim_dep)\nendif\n",
-    "linux_user_ss.add(epoll_shim_dep)\n  linux_user_ss.add(inotify)\nendif\n",
-)
-replace_once(
-    source_dir,
-    "meson.build",
-    "util_ss = ss.source_set()\n",
-    "util_ss = ss.source_set()\nif host_os == 'freebsd'\n  util_ss.add(epoll_shim_dep)\nendif\n",
 )
 replace_once(
     source_dir,
