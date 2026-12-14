@@ -186,8 +186,17 @@ static int connect_daemon(const atomic_bool *stopping)
 static void signal_writer(struct gta6fm_pcm *pcm)
 {
 	const uint64_t one = 1;
-	if (pcm->space_fd >= 0)
-		(void)write(pcm->space_fd, &one, sizeof(one));
+	if (pcm->space_fd < 0)
+		return;
+	for (unsigned retry = 0; retry < 2; ++retry) {
+		const ssize_t written = write(pcm->space_fd, &one, sizeof(one));
+		if (written == (ssize_t)sizeof(one) ||
+		    (written < 0 && errno == EAGAIN))
+			return;
+		if (written < 0 && errno == EINTR)
+			continue;
+		return;
+	}
 }
 
 static void sleep_ms(long milliseconds)
