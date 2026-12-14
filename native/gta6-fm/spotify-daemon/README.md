@@ -23,8 +23,9 @@ make -C native/gta6-fm/spotify-daemon/alsa test
 The integrated GitHub build also checks out the pinned
 [`alsa_soloist_connect` Pulse shim](https://github.com/foonerd/alsa_soloist_connect/tree/b39e14b95d537a55a942166667d0ad737b2d8873),
 runs its five timing/lifecycle regression tests, checks its dynamic library
-dependencies, and packages `libpulse.so.0` with its ABI list, license, and
-source revision. The resulting Linux x86-64 bundle is named
+dependencies, and packages `libpulse.so.0`, the GTA6-FM ALSA plugin and its
+configuration, plus the shim ABI list, license, and source revision. The
+resulting Linux x86-64 bundle is named
 `soloist-linux-amd64-audio-bridge.tar.gz` in the workflow artifact. It does not
 include Spotify's proprietary Soloist binary or any account credentials.
 

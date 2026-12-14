@@ -69,12 +69,19 @@ jobs:
           bundle="$RUNNER_TEMP/soloist-linux-audio-bridge"
           mkdir -p "$bundle"
           install -m 755 "$shim" "$bundle/libpulse.so.0"
+          install -m 755 native/gta6-fm/spotify-daemon/alsa/build/libasound_module_pcm_gta6fm.so "$bundle/"
+          cp native/gta6-fm/spotify-daemon/alsa/asound.conf "$bundle/"
           cp toolchain/alsa_soloist_connect/shim/ABI.txt "$bundle/"
           cp toolchain/alsa_soloist_connect/LICENSE "$bundle/LICENSE"
           git -C toolchain/alsa_soloist_connect rev-parse HEAD > "$bundle/SOURCE_REVISION"
           cp native/gta6-fm/spotify-daemon/README.md "$bundle/GTA6FM-README.md"
-          tar -czf native/gta6-fm/spotify-daemon/alsa/build/soloist-linux-amd64-audio-bridge.tar.gz \
+          archive=native/gta6-fm/spotify-daemon/alsa/build/soloist-linux-amd64-audio-bridge.tar.gz
+          tar -czf "$archive" \
             -C "$bundle" .
+          tar -tzf "$archive" | tee "$RUNNER_TEMP/soloist-bridge-files.txt"
+          grep -Fx './libpulse.so.0' "$RUNNER_TEMP/soloist-bridge-files.txt"
+          grep -Fx './libasound_module_pcm_gta6fm.so' "$RUNNER_TEMP/soloist-bridge-files.txt"
+          grep -Fx './asound.conf' "$RUNNER_TEMP/soloist-bridge-files.txt"
 
       - name: Prepare PS5 SDKs and native link tool
         run: |
