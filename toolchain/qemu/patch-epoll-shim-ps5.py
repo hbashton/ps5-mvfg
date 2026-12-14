@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Guard epoll-shim's optional Capsicum FIFO probe for the PS5 SDK."""
+"""Apply the minimal epoll-shim source adjustments needed by the PS5 SDK."""
 
 from pathlib import Path
 import sys
@@ -16,10 +16,11 @@ def replace_once(source: str, original: str, replacement: str, label: str) -> st
 
 def main() -> None:
     if len(sys.argv) != 2:
-        raise SystemExit(f"usage: {sys.argv[0]} path/to/epollfd_ctx.c")
+        raise SystemExit(f"usage: {sys.argv[0]} path/to/epoll-shim/src")
 
-    path = Path(sys.argv[1])
-    source = path.read_text(encoding="utf-8")
+    source_dir = Path(sys.argv[1])
+    epollfd_path = source_dir / "epollfd_ctx.c"
+    source = epollfd_path.read_text(encoding="utf-8")
     source = replace_once(
         source,
         "#if defined(__FreeBSD__)\n#include <sys/capsicum.h>\n#endif",
@@ -45,7 +46,17 @@ def main() -> None:
     )
     if source.count("EPOLL_SHIM_HAVE_CAPSICUM") != 3:
         raise SystemExit("Capsicum compatibility patch is incomplete")
-    path.write_text(source, encoding="utf-8")
+    epollfd_path.write_text(source, encoding="utf-8")
+
+    timerfd_path = source_dir / "timerfd.c"
+    source = timerfd_path.read_text(encoding="utf-8")
+    source = replace_once(
+        source,
+        "#include <sys/timerfd.h>\n\n#include <sys/event.h>",
+        "#include <stdint.h>\n#include <sys/types.h>\n#include <sys/timerfd.h>\n\n#include <sys/event.h>",
+        "timerfd system type include order",
+    )
+    timerfd_path.write_text(source, encoding="utf-8")
 
 
 if __name__ == "__main__":
