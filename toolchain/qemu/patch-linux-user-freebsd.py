@@ -147,6 +147,78 @@ static int personality(unsigned long persona) { (void)persona; return 0; }
 replace_once(
     source_dir,
     "linux-user/syscall.c",
+    "#include \"uname.h\"",
+    """#include "uname.h"
+#ifdef CONFIG_FREEBSD
+/* FreeBSD does not expose Linux-only helpers used by unrelated guest syscalls. */
+static int qemu_freebsd_umount2(const char *path, int flags)
+{
+    (void)path;
+    (void)flags;
+    errno = ENOSYS;
+    return -1;
+}
+#define umount2 qemu_freebsd_umount2
+static int qemu_freebsd_readahead(int fd, off_t offset, size_t count)
+{
+#ifdef POSIX_FADV_WILLNEED
+    int err = posix_fadvise(fd, offset, count, POSIX_FADV_WILLNEED);
+    if (err) {
+        errno = err;
+        return -1;
+    }
+    return 0;
+#else
+    (void)fd;
+    (void)offset;
+    (void)count;
+    errno = ENOSYS;
+    return -1;
+#endif
+}
+#define readahead qemu_freebsd_readahead
+#define QEMU_HOST_STATFS_FSID0(s) ((s).f_fsid.val[0])
+#define QEMU_HOST_STATFS_FSID1(s) ((s).f_fsid.val[1])
+#define QEMU_HOST_STATFS_NAMELEN(s) ((s).f_namemax)
+#define QEMU_HOST_STATFS_FRSIZE(s) ((s).f_bsize)
+#else
+#define QEMU_HOST_STATFS_FSID0(s) ((s).f_fsid.__val[0])
+#define QEMU_HOST_STATFS_FSID1(s) ((s).f_fsid.__val[1])
+#define QEMU_HOST_STATFS_NAMELEN(s) ((s).f_namelen)
+#define QEMU_HOST_STATFS_FRSIZE(s) ((s).f_frsize)
+#endif""",
+)
+replace_all(
+    source_dir,
+    "linux-user/syscall.c",
+    "stfs.f_fsid.__val[0]",
+    "QEMU_HOST_STATFS_FSID0(stfs)",
+    2,
+)
+replace_all(
+    source_dir,
+    "linux-user/syscall.c",
+    "stfs.f_fsid.__val[1]",
+    "QEMU_HOST_STATFS_FSID1(stfs)",
+    2,
+)
+replace_all(
+    source_dir,
+    "linux-user/syscall.c",
+    "stfs.f_namelen",
+    "QEMU_HOST_STATFS_NAMELEN(stfs)",
+    2,
+)
+replace_all(
+    source_dir,
+    "linux-user/syscall.c",
+    "stfs.f_frsize",
+    "QEMU_HOST_STATFS_FRSIZE(stfs)",
+    2,
+)
+replace_once(
+    source_dir,
+    "linux-user/syscall.c",
     "#ifndef CLONE_IO\n#define CLONE_IO                0x80000000      /* Clone io context */\n#endif",
     """#ifdef CONFIG_FREEBSD
 /* Linux clone flags are guest ABI values and are absent from FreeBSD headers. */
@@ -165,10 +237,67 @@ replace_once(
 #define CLONE_DETACHED          0x00400000
 #define CLONE_CHILD_SETTID      0x01000000
 #endif
+#ifndef CSIGNAL
+#define CSIGNAL                 0x000000ff
+#endif
+#ifndef PROT_GROWSDOWN
+#define PROT_GROWSDOWN          0x01000000
+#endif
 #endif
 #ifndef CLONE_IO
 #define CLONE_IO                0x80000000      /* Clone io context */
 #endif""",
+)
+replace_all(
+    source_dir,
+    "linux-user/syscall.c",
+    "#if defined(TARGET_NR_mq_open) && defined(__NR_mq_open)",
+    "#if defined(TARGET_NR_mq_open) && defined(__NR_mq_open) && !defined(CONFIG_FREEBSD)",
+    2,
+)
+replace_once(
+    source_dir,
+    "linux-user/syscall.c",
+    "    case TARGET_F_GETSIG:\n        ret = F_GETSIG;\n        break;",
+    "    case TARGET_F_GETSIG:\n#ifdef CONFIG_FREEBSD\n        return -TARGET_EINVAL;\n#else\n        ret = F_GETSIG;\n        break;\n#endif",
+)
+replace_once(
+    source_dir,
+    "linux-user/syscall.c",
+    "    case TARGET_F_SETSIG:\n        ret = F_SETSIG;\n        break;",
+    "    case TARGET_F_SETSIG:\n#ifdef CONFIG_FREEBSD\n        return -TARGET_EINVAL;\n#else\n        ret = F_SETSIG;\n        break;\n#endif",
+)
+replace_once(
+    source_dir,
+    "linux-user/syscall.c",
+    "    case TARGET_F_SETLEASE:\n        ret = F_SETLEASE;\n        break;",
+    "    case TARGET_F_SETLEASE:\n#ifdef CONFIG_FREEBSD\n        return -TARGET_EINVAL;\n#else\n        ret = F_SETLEASE;\n        break;\n#endif",
+)
+replace_once(
+    source_dir,
+    "linux-user/syscall.c",
+    "    case TARGET_F_GETLEASE:\n        ret = F_GETLEASE;\n        break;",
+    "    case TARGET_F_GETLEASE:\n#ifdef CONFIG_FREEBSD\n        return -TARGET_EINVAL;\n#else\n        ret = F_GETLEASE;\n        break;\n#endif",
+)
+replace_once(
+    source_dir,
+    "linux-user/syscall.c",
+    "    case TARGET_F_NOTIFY:\n        ret = F_NOTIFY;\n        break;",
+    "    case TARGET_F_NOTIFY:\n#ifdef CONFIG_FREEBSD\n        return -TARGET_EINVAL;\n#else\n        ret = F_NOTIFY;\n        break;\n#endif",
+)
+wrap_between(
+    source_dir,
+    "linux-user/syscall.c",
+    "    case TARGET_NR_mount:\n",
+    "#if defined(TARGET_NR_umount) || defined(TARGET_NR_oldumount)",
+    "#ifdef CONFIG_FREEBSD\n    case TARGET_NR_mount:\n        return -TARGET_ENOSYS;\n#else\n",
+    "#endif /* CONFIG_FREEBSD */\n",
+)
+replace_once(
+    source_dir,
+    "linux-user/syscall.c",
+    "#ifdef TARGET_NR_mlock2\n    case TARGET_NR_mlock2:\n        if (arg3 & ~TARGET_MLOCK_ONFAULT) {\n            return -TARGET_EINVAL;\n        }\n        return get_errno(mlock2(g2h(cpu, arg1), arg2,\n                                 (arg3 & TARGET_MLOCK_ONFAULT) ?\n                                 MLOCK_ONFAULT : 0));\n#endif",
+    "#ifdef TARGET_NR_mlock2\n    case TARGET_NR_mlock2:\n#ifdef CONFIG_FREEBSD\n        if (arg3) {\n            return -TARGET_ENOSYS;\n        }\n        return get_errno(mlock(g2h(cpu, arg1), arg2));\n#else\n        if (arg3 & ~TARGET_MLOCK_ONFAULT) {\n            return -TARGET_EINVAL;\n        }\n        return get_errno(mlock2(g2h(cpu, arg1), arg2,\n                                 (arg3 & TARGET_MLOCK_ONFAULT) ?\n                                 MLOCK_ONFAULT : 0));\n#endif\n#endif",
 )
 replace_once(
     source_dir,
