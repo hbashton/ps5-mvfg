@@ -35,6 +35,7 @@ jobs:
           apt-get download linux-libc-dev
           dpkg-deb -x linux-libc-dev_*.deb compat-out/uapi
           test -f compat-out/uapi/usr/include/linux/capability.h
+          test -f compat-out/uapi/usr/include/x86_64-linux-gnu/asm/types.h
 
       - name: Build QEMU x86_64 Linux-user for FreeBSD
         uses: vmactions/freebsd-vm@v1.6.1
@@ -62,7 +63,7 @@ jobs:
             mkdir "$qemu_src/build"
             cd "$qemu_src/build"
             ../configure \
-              --extra-cflags="-I$repo/compat-out/uapi/usr/include" \
+              --extra-cflags="-I$repo/compat-out/uapi/usr/include -I$repo/compat-out/uapi/usr/include/x86_64-linux-gnu" \
               --enable-linux-user \
               --target-list=x86_64-linux-user \
               --disable-system \
