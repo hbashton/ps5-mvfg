@@ -9,14 +9,25 @@ _start:
     mov $success_len, %edx
     syscall
     cmp $success_len, %rax
-    jne fail
+    jne write_failed
     mov $60, %eax             /* exit */
     xor %edi, %edi
     syscall
 
-fail:
+write_failed:
+    /* Keep the failing errno visible to CI without relying on write again. */
+    test %rax, %rax
+    jns short_write
+    neg %eax
+    add $128, %eax            /* exit = 128 + Linux errno */
+    mov %eax, %edi
+    jmp exit_guest
+
+short_write:
+    mov $200, %edi
+
+exit_guest:
     mov $60, %eax
-    mov $1, %edi
     syscall
 
 .section .rodata
