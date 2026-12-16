@@ -11,6 +11,7 @@
 #include <sys/types.h>
 #include <sys/user.h>
 #include <sys/socket.h>
+#include <sys/select.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include "svc_inject.h"
@@ -31,10 +32,9 @@ __asm__(".section .rodata\n"
 struct vr_hdr { char magic[4]; uint8_t type, flags; uint16_t reserved; uint32_t seq; };
 
 int vr_service_alive(int wait_ms) {
+    if (wait_ms <= 0) return 0;
     int s = socket(AF_INET, SOCK_DGRAM, 0);
     if (s < 0) return 0;
-    struct timeval tv = {.tv_sec = 0, .tv_usec = 100 * 1000};
-    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
     struct sockaddr_in to;
     memset(&to, 0, sizeof to);
     to.sin_family = AF_INET;
@@ -42,11 +42,25 @@ int vr_service_alive(int wait_ms) {
     to.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     struct vr_hdr p = {{'V', 'R', 'A', 'D'}, 4, 0, 0, 0};
     int ok = 0;
-    for (int t = 0; t < wait_ms / 100 && !ok; t++) {
-        sendto(s, &p, sizeof p, 0, (struct sockaddr *)&to, sizeof to);
+    for (int elapsed = 0; elapsed < wait_ms && !ok;) {
+        int slice_ms = wait_ms - elapsed;
+        if (slice_ms > 100) slice_ms = 100;
+        elapsed += slice_ms;
+        if (sendto(s, &p, sizeof p, 0, (struct sockaddr *)&to, sizeof to) < 0)
+            continue;
+
+        fd_set readable;
+        FD_ZERO(&readable);
+        if (s >= FD_SETSIZE) break;
+        FD_SET(s, &readable);
+        struct timeval tv = {.tv_sec = slice_ms / 1000,
+                             .tv_usec = (slice_ms % 1000) * 1000};
+        int ready = select(s + 1, &readable, NULL, NULL, &tv);
+        if (ready <= 0 || !FD_ISSET(s, &readable)) continue;
+
         char r[64];
-        ssize_t n = recv(s, r, sizeof r - 1, 0);
-        if (n > 4 && !memcmp(r, "PONG", 4)) ok = 1;
+        ssize_t n = recv(s, r, sizeof r - 1, MSG_DONTWAIT);
+        if (n >= 4 && !memcmp(r, "PONG", 4)) ok = 1;
     }
     close(s);
     return ok;
@@ -98,13 +112,16 @@ static void kill_old_svc(void (*log)(const char *)) {
 }
 
 int vr_inject_service(void (*log)(const char *)) {
+    if (log) log("speaker startup: cleaning stale service record");
     kill_old_svc(log);
+    if (log) log("speaker startup: probing localhost:9110");
     if (vr_service_alive(300)) {
         if (log) log("old speaker service found, sending QUIT");
         quit_old_service();
         usleep(2000000);
         kill_old_svc(log);
     }
+    if (log) log("speaker startup: probing complete; contacting loader");
     size_t sz = (size_t)(vr_svc_elf_end - vr_svc_elf_start);
     for (int attempt = 0; attempt < 2; attempt++) {
         char m[96];

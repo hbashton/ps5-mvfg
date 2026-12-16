@@ -58,6 +58,7 @@ static uint32_t g_seq;
 
 static void L(const char *fmt, ...) {
     if (!g_log) return;
+    flockfile(g_log);
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     fprintf(g_log, "[%ld.%03ld] ", (long)ts.tv_sec, ts.tv_nsec / 1000000);
@@ -67,6 +68,7 @@ static void L(const char *fmt, ...) {
     va_end(a);
     fputc('\n', g_log);
     fflush(g_log);
+    funlockfile(g_log);
 }
 static void Ls(const char *s) {
     L("%s", s);
