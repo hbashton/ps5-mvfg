@@ -58,17 +58,24 @@ static uint32_t g_seq;
 
 static void L(const char *fmt, ...) {
     if (!g_log) return;
-    flockfile(g_log);
+    char line[2048];
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
-    fprintf(g_log, "[%ld.%03ld] ", (long)ts.tv_sec, ts.tv_nsec / 1000000);
+    int prefix = snprintf(line, sizeof line, "[%ld.%03ld] ",
+                          (long)ts.tv_sec, ts.tv_nsec / 1000000);
+    if (prefix < 0 || (size_t)prefix >= sizeof line - 1) return;
     va_list a;
     va_start(a, fmt);
-    vfprintf(g_log, fmt, a);
+    size_t available = sizeof line - (size_t)prefix - 1;
+    int message = vsnprintf(line + prefix, available, fmt, a);
     va_end(a);
-    fputc('\n', g_log);
+    if (message < 0) return;
+    size_t used = (size_t)prefix;
+    size_t max_message = available - 1;
+    used += (size_t)message < max_message ? (size_t)message : max_message;
+    line[used++] = '\n';
+    fwrite(line, 1, used, g_log);
     fflush(g_log);
-    funlockfile(g_log);
 }
 static void Ls(const char *s) {
     L("%s", s);
