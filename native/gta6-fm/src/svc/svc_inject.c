@@ -7,12 +7,12 @@
 #include <stdio.h>
 #include <string.h>
 #include <signal.h>
+#include <fcntl.h>
 #include <unistd.h>
 #include <sys/sysctl.h>
 #include <sys/types.h>
 #include <sys/user.h>
 #include <sys/socket.h>
-#include <sys/select.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include "svc_inject.h"
@@ -44,11 +44,15 @@ static int service_alive_probe(int wait_ms, void (*log)(const char *)) {
     if (wait_ms <= 0) return 0;
     int s = socket(AF_INET, SOCK_DGRAM, 0);
     if (s < 0) { log_errno(log, "speaker probe: socket"); return 0; }
-    if (s >= FD_SETSIZE) {
-        if (log) log("speaker probe: socket descriptor exceeds select limit");
+    int flags = fcntl(s, F_GETFL, 0);
+    if (flags < 0 || fcntl(s, F_SETFL, flags | O_NONBLOCK) < 0) {
+        int err = errno;
         close(s);
+        errno = err;
+        log_errno(log, "speaker probe: nonblocking setup");
         return 0;
     }
+    if (log) log("speaker probe: nonblocking UDP socket ready");
     struct sockaddr_in to;
     memset(&to, 0, sizeof to);
     to.sin_family = AF_INET;
@@ -57,43 +61,55 @@ static int service_alive_probe(int wait_ms, void (*log)(const char *)) {
     struct vr_hdr p = {{'V', 'R', 'A', 'D'}, 4, 0, 0, 0};
     int ok = 0;
     int sent = 0;
+    int attempts = 0;
     int last_error = 0;
+    const char *error_stage = "speaker probe";
+    int next_ping_ms = 0;
     for (int elapsed = 0; elapsed < wait_ms && !ok;) {
-        int slice_ms = wait_ms - elapsed;
-        if (slice_ms > 100) slice_ms = 100;
-        elapsed += slice_ms;
-        if (sendto(s, &p, sizeof p, 0, (struct sockaddr *)&to, sizeof to) < 0) {
-            last_error = errno;
-            continue;
+        if (elapsed >= next_ping_ms) {
+            attempts++;
+            if (log) {
+                char msg[80];
+                snprintf(msg, sizeof msg, "speaker probe: sending PING attempt %d", attempts);
+                log(msg);
+            }
+            if (sendto(s, &p, sizeof p, 0, (struct sockaddr *)&to, sizeof to) < 0) {
+                last_error = errno;
+                error_stage = "speaker probe sendto";
+            } else {
+                sent++;
+                last_error = 0;
+                if (log) log("speaker probe: PING sent; polling for PONG");
+            }
+            next_ping_ms += 100;
         }
-        sent++;
-
-        fd_set readable;
-        FD_ZERO(&readable);
-        FD_SET(s, &readable);
-        struct timeval tv = {.tv_sec = slice_ms / 1000,
-                             .tv_usec = (slice_ms % 1000) * 1000};
-        int ready = select(s + 1, &readable, NULL, NULL, &tv);
-        if (ready < 0) {
-            if (errno != EINTR) { last_error = errno; break; }
-            continue;
-        }
-        if (ready == 0 || !FD_ISSET(s, &readable)) continue;
 
         char r[64];
         ssize_t n = recv(s, r, sizeof r - 1, MSG_DONTWAIT);
         if (n < 0) {
-            if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)
+            if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
                 last_error = errno;
-            continue;
+                error_stage = "speaker probe recv";
+                break;
+            }
+        } else if (n >= 4 && !memcmp(r, "PONG", 4)) {
+            ok = 1;
+        } else if (n > 0 && log) {
+            char msg[88];
+            snprintf(msg, sizeof msg, "speaker probe: ignored non-PONG response (%zd bytes)", n);
+            log(msg);
         }
-        if (n >= 4 && !memcmp(r, "PONG", 4)) ok = 1;
+
+        int slice_ms = wait_ms - elapsed;
+        if (slice_ms > 10) slice_ms = 10;
+        usleep((useconds_t)slice_ms * 1000);
+        elapsed += slice_ms;
     }
     close(s);
     if (ok && log) log("speaker probe: received PONG from localhost:9110");
     else if (last_error) {
         errno = last_error;
-        log_errno(log, "speaker probe");
+        log_errno(log, error_stage);
     } else if (log && sent == 0) log("speaker probe: no PING was sent");
     else if (log) {
         char msg[96];
