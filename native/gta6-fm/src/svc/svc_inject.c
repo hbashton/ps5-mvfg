@@ -65,7 +65,9 @@ static int service_alive_probe(int wait_ms, void (*log)(const char *)) {
     int last_error = 0;
     const char *error_stage = "speaker probe";
     int next_ping_ms = 0;
+    int poll_no = 0;
     for (int elapsed = 0; elapsed < wait_ms && !ok;) {
+        poll_no++;
         if (elapsed >= next_ping_ms) {
             attempts++;
             if (log) {
@@ -85,17 +87,22 @@ static int service_alive_probe(int wait_ms, void (*log)(const char *)) {
         }
 
         char r[64];
-        if (elapsed == 0 && log) log("speaker probe: entering nonblocking recv");
-        ssize_t n = recv(s, r, sizeof r - 1, MSG_DONTWAIT);
-        if (elapsed == 0 && log) {
+        if (log) {
             char msg[96];
-            if (n < 0) snprintf(msg, sizeof msg, "speaker probe: recv returned %zd (errno %d)", n, errno);
-            else snprintf(msg, sizeof msg, "speaker probe: recv returned %zd bytes", n);
+            snprintf(msg, sizeof msg, "speaker probe: poll %d at %d ms; recv begin", poll_no, elapsed);
+            log(msg);
+        }
+        ssize_t n = recv(s, r, sizeof r - 1, MSG_DONTWAIT);
+        int recv_error = n < 0 ? errno : 0;
+        if (log) {
+            char msg[96];
+            if (n < 0) snprintf(msg, sizeof msg, "speaker probe: poll %d recv rc %zd (errno %d)", poll_no, n, recv_error);
+            else snprintf(msg, sizeof msg, "speaker probe: poll %d recv returned %zd bytes", poll_no, n);
             log(msg);
         }
         if (n < 0) {
-            if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
-                last_error = errno;
+            if (recv_error != EAGAIN && recv_error != EWOULDBLOCK && recv_error != EINTR) {
+                last_error = recv_error;
                 error_stage = "speaker probe recv";
                 break;
             }
@@ -109,12 +116,17 @@ static int service_alive_probe(int wait_ms, void (*log)(const char *)) {
 
         int slice_ms = wait_ms - elapsed;
         if (slice_ms > 10) slice_ms = 10;
-        if (elapsed == 0 && log) log("speaker probe: entering 10 ms wait");
-        int sleep_rc = usleep((useconds_t)slice_ms * 1000);
-        if (elapsed == 0 && log) {
+        if (log) {
             char msg[96];
-            if (sleep_rc < 0) snprintf(msg, sizeof msg, "speaker probe: wait interrupted (errno %d)", errno);
-            else snprintf(msg, sizeof msg, "speaker probe: 10 ms wait returned");
+            snprintf(msg, sizeof msg, "speaker probe: poll %d; wait %d ms begin", poll_no, slice_ms);
+            log(msg);
+        }
+        int sleep_rc = usleep((useconds_t)slice_ms * 1000);
+        int sleep_error = sleep_rc < 0 ? errno : 0;
+        if (log) {
+            char msg[96];
+            if (sleep_rc < 0) snprintf(msg, sizeof msg, "speaker probe: poll %d wait interrupted (errno %d)", poll_no, sleep_error);
+            else snprintf(msg, sizeof msg, "speaker probe: poll %d wait returned", poll_no);
             log(msg);
         }
         elapsed += slice_ms;
