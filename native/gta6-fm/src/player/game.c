@@ -3,6 +3,7 @@
 // radio list re-add.  Ported from VI-Patch radiocustom.c + vi_radio.c + vipatch.c
 // (PPSA38500 v01.002.001 / v01.002.002).
 #include <stdarg.h>
+#include <errno.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -304,16 +305,47 @@ static int title_of_pid(pid_t pid, char out[16]) {
 pid_t game_find_gta(void) {
     int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PROC, 0};
     size_t sz = 0; uint8_t *buf, *p; pid_t found = -1; char tid[16];
-    if (sysctl(mib, 4, NULL, &sz, NULL, 0) || !(buf = malloc(sz))) return -1;
-    if (sysctl(mib, 4, buf, &sz, NULL, 0)) { free(buf); return -1; }
+    if (sysctl(mib, 4, NULL, &sz, NULL, 0)) {
+        int err = errno;
+        if (L) L("game: process-list size query failed (errno %d)", err);
+        return -1;
+    }
+    buf = malloc(sz);
+    if (!buf) {
+        int err = errno;
+        if (L) L("game: process-list allocation failed for %zu bytes (errno %d)", sz, err);
+        return -1;
+    }
+    if (sysctl(mib, 4, buf, &sz, NULL, 0)) {
+        int err = errno;
+        free(buf);
+        if (L) L("game: process-list read failed (errno %d)", err);
+        return -1;
+    }
+    unsigned eboot_count = 0;
+    char last_title[16] = "none";
     for (p = buf; p < buf + sz;) {
         struct kinfo_proc *ki = (struct kinfo_proc *)p;
         if (ki->ki_structsize <= 0) break;
         p += ki->ki_structsize;
         if (ki->ki_pid <= 0 || strncmp(ki->ki_comm, "eboot.bin", 9)) continue;
-        if (!title_of_pid(ki->ki_pid, tid) && !strcmp(tid, TITLE)) { found = ki->ki_pid; break; }
+        eboot_count++;
+        if (title_of_pid(ki->ki_pid, tid)) {
+            snprintf(last_title, sizeof last_title, "unreadable");
+            continue;
+        }
+        snprintf(last_title, sizeof last_title, "%s", tid);
+        if (!strcmp(tid, TITLE)) { found = ki->ki_pid; break; }
     }
-    free(buf); return found;
+    free(buf);
+    if (found >= 0) {
+        if (L) L("game: matched title %s at pid %d (%u eboot.bin candidate(s))",
+                 TITLE, (int)found, eboot_count);
+    } else if (L) {
+        L("game: no %s match among %u eboot.bin candidate(s); last title %s",
+          TITLE, eboot_count, last_title);
+    }
+    return found;
 }
 
 pid_t game_get_pid(void) { return g_pid; }
