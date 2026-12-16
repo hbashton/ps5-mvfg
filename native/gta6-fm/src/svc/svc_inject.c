@@ -85,7 +85,14 @@ static int service_alive_probe(int wait_ms, void (*log)(const char *)) {
         }
 
         char r[64];
+        if (elapsed == 0 && log) log("speaker probe: entering nonblocking recv");
         ssize_t n = recv(s, r, sizeof r - 1, MSG_DONTWAIT);
+        if (elapsed == 0 && log) {
+            char msg[96];
+            if (n < 0) snprintf(msg, sizeof msg, "speaker probe: recv returned %zd (errno %d)", n, errno);
+            else snprintf(msg, sizeof msg, "speaker probe: recv returned %zd bytes", n);
+            log(msg);
+        }
         if (n < 0) {
             if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
                 last_error = errno;
@@ -102,7 +109,14 @@ static int service_alive_probe(int wait_ms, void (*log)(const char *)) {
 
         int slice_ms = wait_ms - elapsed;
         if (slice_ms > 10) slice_ms = 10;
-        usleep((useconds_t)slice_ms * 1000);
+        if (elapsed == 0 && log) log("speaker probe: entering 10 ms wait");
+        int sleep_rc = usleep((useconds_t)slice_ms * 1000);
+        if (elapsed == 0 && log) {
+            char msg[96];
+            if (sleep_rc < 0) snprintf(msg, sizeof msg, "speaker probe: wait interrupted (errno %d)", errno);
+            else snprintf(msg, sizeof msg, "speaker probe: 10 ms wait returned");
+            log(msg);
+        }
         elapsed += slice_ms;
     }
     close(s);
